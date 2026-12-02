@@ -258,6 +258,10 @@ pub const FREE_TEXT: &[(&str, &str)] = &[
         "where your own sidecar listens",
     ),
     ("recording.summary_instruction", "rules in your own words"),
+    (
+        "hotkeys.mouse_device",
+        "part of a device name, as `libinput list-devices` shows it",
+    ),
     ("hooks.on_record_start", "a shell command of your own"),
     ("hooks.on_record_stop", "a shell command of your own"),
     ("llm_commands.name", "a name you choose"),
@@ -832,6 +836,36 @@ const HOTKEYS: &[Field] = &[
         "next_profile",
         HOTKEY,
         "Switch to the next config profile: base, then the profiles by name.",
+    ),
+    field(
+        "hotkeys.hold",
+        "hold",
+        HOTKEY,
+        "Push-to-talk: dictate while it is held, transcribe on release. A mouse button \
+         works too (MouseSide).",
+    ),
+    field(
+        "hotkeys.hold_min_ms",
+        "hold min",
+        ms(50, 2000, 50, 250),
+        "A hold released sooner cancels instead of transcribing. With caps lock hold, how \
+         long Caps Lock is held before dictation starts.",
+    ),
+    field(
+        "hotkeys.caps_lock_hold",
+        "caps lock hold",
+        Kind::Bool,
+        "X11 only: tap Caps Lock for caps as usual, hold it to dictate (push-to-talk). Caps \
+         is left as it was after a hold.",
+    ),
+    field(
+        "hotkeys.mouse_device",
+        "mouse device",
+        Kind::Text {
+            unset: Some("every mouse"),
+            check: None,
+        },
+        "Mouse-button hotkeys fire only from mice whose name contains this, any case.",
     ),
 ];
 
@@ -1563,6 +1597,10 @@ mod tests {
                 speak: some("d"),
                 recording: some("e"),
                 next_profile: some("f"),
+                hold: some("g"),
+                hold_min_ms: 400,
+                caps_lock_hold: true,
+                mouse_device: some("h"),
             }),
             hooks: Some(HooksConfig {
                 media_auto_pause: true,
@@ -1935,7 +1973,8 @@ mod tests {
     #[test]
     fn steppers_hold_their_defaults() {
         let defaults = toml::Table::try_from(
-            toml::from_str::<Config>("[local-whisper]\n[overlay]\n[recording]\n").unwrap(),
+            toml::from_str::<Config>("[local-whisper]\n[overlay]\n[recording]\n[hotkeys]\n")
+                .unwrap(),
         )
         .unwrap();
         let at = |path: &str| {
@@ -1975,8 +2014,15 @@ mod tests {
     /// dialog.
     #[test]
     fn every_hotkey_row_uses_the_dialog() {
+        // How the push-to-talk bindings behave, not bindings themselves.
+        let settings = [
+            "hotkeys.hold_min_ms",
+            "hotkeys.caps_lock_hold",
+            "hotkeys.mouse_device",
+        ];
         for (path, field) in every_field() {
-            let hotkey = path.starts_with("hotkeys.") || path.ends_with("hotkey");
+            let hotkey = (path.starts_with("hotkeys.") && !settings.contains(&path.as_str()))
+                || path.ends_with("hotkey");
             assert_eq!(hotkey, matches!(field.kind, Kind::Hotkey { .. }), "{path}");
         }
     }

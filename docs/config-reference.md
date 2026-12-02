@@ -130,6 +130,10 @@ Guide: [Hotkeys](configuration.md#hotkeys).
 | `speak` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Read the selection aloud ([tts]). |
 | `recording` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Start and stop a recording of mic and system audio. Needs the `recording` build feature. |
 | `next_profile` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Switch to the next config profile: base, then the profiles by name. |
+| `hold` | hotkey | unset | a key combo ([syntax](configuration.md#hotkeys)) | Push-to-talk: dictate while it is held, transcribe on release. A mouse button works too (MouseSide). |
+| `hold_min_ms` | integer (ms) | `300` | 50 to 2000 | A hold released sooner cancels instead of transcribing. With caps lock hold, how long Caps Lock is held before dictation starts. |
+| `caps_lock_hold` | bool | `false` | `true`, `false` | X11 only: tap Caps Lock for caps as usual, hold it to dictate (push-to-talk). Caps is left as it was after a hold. |
+| `mouse_device` | string | unset (every mouse) | text | Mouse-button hotkeys fire only from mice whose name contains this, any case. |
 
 ## [overlay]
 

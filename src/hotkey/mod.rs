@@ -1,24 +1,34 @@
 //! Global hotkey listener via evdev input devices.
 //!
-//! Passively monitors keyboard input devices for configured key combos
-//! and sends commands to the daemon when they match.
+//! Passively monitors keyboards, and mice when a binding names a mouse
+//! button, for configured combos and sends commands to the daemon when they
+//! match. Devices are never grabbed: every key and button still reaches the
+//! focused window. Each device's task forwards its key events to one task
+//! that tracks the keys held across all devices, matches the bindings and
+//! drives push-to-talk ([`hold`]).
 
+mod caps_lock;
+mod hold;
 mod parse;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use evdev::{AttributeSetRef, Device, EventType, InputEventKind, Key};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tokio::time::Instant;
+use tracing::{debug, error, info, warn};
 
 use crate::agent::{Agent, AgentAction};
 use crate::llm::LlmCommandConfig;
 #[cfg(feature = "recording")]
 use crate::recording::{RecordingAction, RecordingOptions};
-use crate::{Command, HotkeyConfig};
-pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES};
+use crate::{Command, HoldAction, HotkeyConfig};
+use hold::{HoldEvent, HoldMachine, HoldTrigger};
+pub use parse::{
+    hotkey_parts, is_mouse_button, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES,
+};
 
 /// How often to discover newly connected or disconnected keyboards.
 const HOTKEY_SCAN_INTERVAL: Duration = Duration::from_secs(2);
@@ -38,12 +48,36 @@ struct HotkeyAction {
     command: Command,
 }
 
+/// What a device's task, or the device scan, tells [`dispatch`].
+enum Input {
+    /// A key press (`down`) or release on device `device`, with the
+    /// kernel's timestamp of it.
+    Key {
+        device: u64,
+        key: Key,
+        down: bool,
+        time: SystemTime,
+    },
+    /// Device `device` is gone (unplugged, or its task ended): the keys it
+    /// held count as released.
+    Gone(u64),
+}
+
+/// A device the listener has open: its task, the id its events carry, and
+/// whether it is a keyboard and whether its mouse buttons count.
+struct Listener {
+    task: tokio::task::JoinHandle<()>,
+    id: u64,
+    keyboard: bool,
+    mouse: bool,
+}
+
 /// Start the global hotkey listener.
 ///
-/// Enumerates keyboard input devices other than whisrs's own, listens for key
-/// events, and sends matching commands through the provided channel. Rescans
-/// for keyboards while running so hotplugged devices and late permission
-/// changes are picked up.
+/// Enumerates keyboard input devices other than whisrs's own (and, for
+/// mouse-button bindings, mice), listens for key events, and sends matching
+/// commands through the provided channel. Rescans for devices while running
+/// so hotplugged devices and late permission changes are picked up.
 pub async fn start_hotkey_listener(
     config: &HotkeyConfig,
     llm_commands: &[LlmCommandConfig],
@@ -51,33 +85,68 @@ pub async fn start_hotkey_listener(
     cmd_tx: mpsc::Sender<Command>,
 ) {
     let actions = build_actions(config, llm_commands, agents);
+    let mut hold = build_hold(config);
+    let caps_lock = caps_lock_fixer(&mut hold);
 
-    if actions.is_empty() {
+    if actions.is_empty() && hold.is_empty() {
         debug!("no hotkeys configured");
         return;
     }
 
-    let mut listeners: HashMap<NodeId, tokio::task::JoinHandle<()>> = HashMap::new();
-    // Not keyboards, or our own devices: remembered so they are not reopened.
+    let mouse_buttons: HashSet<Key> = actions
+        .iter()
+        .map(|a| &a.binding)
+        .chain(hold.triggers().iter().map(|t| &t.binding))
+        .map(|b| b.trigger)
+        .filter(|&k| is_mouse_button(k))
+        .collect();
+    let mouse_device = config
+        .mouse_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_lowercase);
+
+    let (event_tx, event_rx) = mpsc::channel(64);
+    tokio::spawn(dispatch(actions, hold, caps_lock, event_rx, cmd_tx));
+
+    let mut listeners: HashMap<NodeId, Listener> = HashMap::new();
+    let mut next_id: u64 = 0;
+    // Not keyboards or mice to use, or our own devices: remembered so they
+    // are not reopened.
     let mut non_keyboards = HashSet::new();
-    // Scans in a row with no listener, and whether an open in them was denied.
+    // Scans in a row with no keyboard listener, and whether an open in them
+    // was denied; scans in a row with no mouse for the mouse-button hotkeys.
     let mut idle_scans = 0;
     let mut denied = false;
+    let mut mouseless_scans = 0;
     // Each warning below fires once.
     let mut warned = false;
+    let mut mouse_warned = false;
     let mut listing_warned = false;
     loop {
         match input_nodes() {
             Ok(nodes) => {
                 // A listener that ended is dropped, so its node is reopened.
-                listeners.retain(|_, task| !task.is_finished());
+                let mut gone = Vec::new();
+                listeners.retain(|_, l| {
+                    let alive = !l.task.is_finished();
+                    if !alive {
+                        gone.push(l.id);
+                    }
+                    alive
+                });
                 let (added, removed) =
                     diff_nodes(listeners.keys().chain(non_keyboards.iter()), &nodes);
                 for node in removed {
-                    if let Some(task) = listeners.remove(&node) {
-                        task.abort();
+                    if let Some(l) = listeners.remove(&node) {
+                        l.task.abort();
+                        gone.push(l.id);
                     }
                     non_keyboards.remove(&node);
+                }
+                for id in gone {
+                    let _ = event_tx.send(Input::Gone(id)).await;
                 }
                 for node in added {
                     let device = match Device::open(&node.0) {
@@ -88,37 +157,49 @@ pub async fn start_hotkey_listener(
                             continue;
                         }
                     };
-                    if !is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES) {
+                    let name = device.name().unwrap_or("unknown").to_string();
+                    let mouse_ok =
+                        !mouse_buttons.is_empty() && name_matches(&name, mouse_device.as_deref());
+                    let keyboard = is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES);
+                    if keyboard {
+                        info!("hotkey listener monitoring keyboard: {name}");
+                    } else if mouse_ok
+                        && !OWN_DEVICE_NAMES.contains(&name.as_str())
+                        && is_mouse(&device, &mouse_buttons)
+                    {
+                        info!("hotkey listener monitoring mouse: {name}");
+                    } else {
                         non_keyboards.insert(node);
                         continue;
                     }
-                    let name = device.name().unwrap_or("unknown").to_string();
-                    info!("hotkey listener monitoring keyboard: {name}");
-                    let bindings: Vec<_> = actions
-                        .iter()
-                        .map(|a| {
-                            (
-                                a.binding.modifiers.clone(),
-                                a.binding.trigger,
-                                a.command.clone(),
-                            )
-                        })
-                        .collect();
-                    let tx = cmd_tx.clone();
+                    let id = next_id;
+                    next_id += 1;
+                    let tx = event_tx.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(e) = forward_device(device, id, mouse_ok, tx).await {
+                            debug!("hotkey listener for '{name}' stopped: {e}");
+                        }
+                    });
                     listeners.insert(
                         node,
-                        tokio::spawn(async move {
-                            if let Err(e) = listen_device(device, &bindings, tx).await {
-                                debug!("hotkey listener for '{name}' stopped: {e}");
-                            }
-                        }),
+                        Listener {
+                            task,
+                            id,
+                            keyboard,
+                            mouse: mouse_ok,
+                        },
                     );
                 }
-                if listeners.is_empty() {
-                    idle_scans += 1;
-                } else {
+                if listeners.values().any(|l| l.keyboard) {
                     idle_scans = 0;
                     denied = false;
+                } else {
+                    idle_scans += 1;
+                }
+                if mouse_buttons.is_empty() || listeners.values().any(|l| l.mouse) {
+                    mouseless_scans = 0;
+                } else {
+                    mouseless_scans += 1;
                 }
                 if idle_scans >= HOTKEY_WARN_SCANS && !warned {
                     warned = true;
@@ -136,6 +217,16 @@ pub async fn start_hotkey_listener(
                         );
                     }
                 }
+                if mouseless_scans >= HOTKEY_WARN_SCANS && !mouse_warned {
+                    mouse_warned = true;
+                    warn!(
+                        "no mouse{} found for the mouse-button hotkeys yet",
+                        mouse_device
+                            .as_deref()
+                            .map(|n| format!(" named like '{n}'"))
+                            .unwrap_or_default()
+                    );
+                }
             }
             Err(e) => {
                 if !listing_warned {
@@ -145,6 +236,62 @@ pub async fn start_hotkey_listener(
             }
         }
         tokio::time::sleep(HOTKEY_SCAN_INTERVAL).await;
+    }
+}
+
+/// The push-to-talk triggers: `[hotkeys] hold` and `caps_lock_hold`. An
+/// invalid `hold` is warned about and skipped, as other bindings are.
+fn build_hold(config: &HotkeyConfig) -> HoldMachine {
+    let mut triggers = Vec::new();
+    if let Some(spec) = config.hold.as_deref().filter(|s| !s.trim().is_empty()) {
+        match parse_hotkey(spec) {
+            Ok(binding) => {
+                info!("hotkey: hold = {spec} (push-to-talk)");
+                triggers.push(HoldTrigger::hold(binding));
+            }
+            Err(e) => warn!("invalid hold hotkey '{spec}': {e}"),
+        }
+    }
+    if config.caps_lock_hold {
+        info!("hotkey: caps_lock_hold (tap = Caps Lock, hold = push-to-talk)");
+        triggers.push(HoldTrigger::caps_lock());
+    }
+    HoldMachine::new(triggers, Duration::from_millis(config.hold_min_ms))
+}
+
+/// The thread that keeps Caps Lock's lock right under `caps_lock_hold`.
+/// Where it cannot work (Wayland, no X server), Caps Lock is refused: an
+/// error is logged and it is left unbound.
+fn caps_lock_fixer(
+    hold: &mut HoldMachine,
+) -> Option<std::sync::mpsc::Sender<caps_lock::CapsEvent>> {
+    if !hold.triggers().iter().any(|t| t.caps_lock) {
+        return None;
+    }
+    match caps_lock::CapsLock::connect() {
+        Ok(fixer) => {
+            match fixer.key() {
+                Ok(caps_lock::CapsKey::Other) => warn!(
+                    "caps_lock_hold: an XKB option maps Caps Lock to another key; holding it \
+                     dictates, its own action is left as it is"
+                ),
+                Ok(key) => debug!("caps_lock_hold: Caps Lock is {key:?}"),
+                Err(e) => warn!("caps_lock_hold: cannot read the keymap: {e:#}"),
+            }
+            match fixer.spawn() {
+                Ok(tx) => Some(tx),
+                Err(e) => {
+                    error!("caps_lock_hold refused, Caps Lock is not bound: {e:#}");
+                    hold.remove_caps_lock();
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            error!("caps_lock_hold refused, Caps Lock is not bound: {e:#}");
+            hold.remove_caps_lock();
+            None
+        }
     }
 }
 
@@ -305,6 +452,23 @@ fn input_nodes() -> anyhow::Result<HashSet<NodeId>> {
     Ok(nodes)
 }
 
+/// Whether `name` contains `filter` (lowercase), any case; no filter
+/// matches every name.
+fn name_matches(name: &str, filter: Option<&str>) -> bool {
+    filter.is_none_or(|f| name.to_lowercase().contains(f))
+}
+
+/// Whether `device` is a mouse with one of `buttons`: it has a left button
+/// and is no touchpad (those report finger tools).
+fn is_mouse(device: &Device, buttons: &HashSet<Key>) -> bool {
+    let Some(keys) = device.supported_keys() else {
+        return false;
+    };
+    keys.contains(Key::BTN_LEFT)
+        && !keys.contains(Key::BTN_TOOL_FINGER)
+        && buttons.iter().any(|&b| keys.contains(b))
+}
+
 /// Whether `path` names an `eventN` node.
 fn is_event_node(path: &Path) -> bool {
     path.file_name()
@@ -443,48 +607,144 @@ fn diff_nodes<'a>(
     (added, removed)
 }
 
-/// Listen on a single device for hotkey combos.
-async fn listen_device(
+/// Forward one device's key presses and releases to [`dispatch`], tagged
+/// with its `id`. Repeats are dropped, and so are mouse buttons unless
+/// `mouse_ok`.
+async fn forward_device(
     device: Device,
-    actions: &[(Vec<Key>, Key, Command)],
-    cmd_tx: mpsc::Sender<Command>,
+    id: u64,
+    mouse_ok: bool,
+    tx: mpsc::Sender<Input>,
 ) -> anyhow::Result<()> {
-    // Track which keys are currently held.
-    let mut held_keys: HashSet<Key> = HashSet::new();
-
-    // Wrap device in async fd.
     let mut stream = device.into_event_stream()?;
-
     loop {
         let event = stream.next_event().await?;
-
         if event.event_type() != EventType::KEY {
             continue;
         }
-
-        let key = match event.kind() {
-            InputEventKind::Key(k) => k,
-            _ => continue,
+        let InputEventKind::Key(key) = event.kind() else {
+            continue;
         };
+        if is_mouse_button(key) && !mouse_ok {
+            continue;
+        }
+        let down = match event.value() {
+            1 => true,
+            0 => false,
+            _ => continue, // Repeat (2).
+        };
+        let event = Input::Key {
+            device: id,
+            key,
+            down,
+            time: event.timestamp(),
+        };
+        if tx.send(event).await.is_err() {
+            return Ok(());
+        }
+    }
+}
 
-        match event.value() {
-            1 => {
-                // Key press.
-                held_keys.insert(key);
-
-                // Check if any hotkey combo matches.
-                for (modifiers, trigger, command) in actions {
-                    if key == *trigger && modifiers_held(&held_keys, modifiers) {
-                        debug!("hotkey matched: {:?}", command);
-                        let _ = cmd_tx.send(command.clone()).await;
+/// Match every device's key events against the bindings and the hold
+/// triggers, and send the commands they ask for. Tracks the keys held across
+/// devices, so a modifier on one keyboard and a mouse button combine; a
+/// device that goes away releases the keys it held.
+async fn dispatch(
+    actions: Vec<HotkeyAction>,
+    mut hold: HoldMachine,
+    caps_lock: Option<std::sync::mpsc::Sender<caps_lock::CapsEvent>>,
+    mut events: mpsc::Receiver<Input>,
+    cmd_tx: mpsc::Sender<Command>,
+) {
+    // The keys each device holds, and all of them together.
+    let mut held_by: HashMap<u64, HashSet<Key>> = HashMap::new();
+    let mut held: HashSet<Key> = HashSet::new();
+    let send_caps = |event| {
+        if let Some(caps) = &caps_lock {
+            let _ = caps.send(event);
+        }
+    };
+    loop {
+        let deadline = hold.deadline();
+        let tick = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(Instant::from_std(deadline)).await,
+                None => std::future::pending().await,
+            }
+        };
+        let (hold_events, time) = tokio::select! {
+            input = events.recv() => {
+                let Some(input) = input else { return };
+                let now = std::time::Instant::now();
+                // The keys this input releases for good: none still held on
+                // another device.
+                let (released, time) = match input {
+                    Input::Key { device, key, down: true, time } => {
+                        held_by.entry(device).or_default().insert(key);
+                        held.insert(key);
+                        for action in &actions {
+                            if key == action.binding.trigger
+                                && modifiers_held(&held, &action.binding.modifiers)
+                            {
+                                debug!("hotkey matched: {:?}", action.command);
+                                let _ = cmd_tx.send(action.command.clone()).await;
+                            }
+                        }
+                        (Vec::new(), Some((hold.press(key, &held, now), time)))
                     }
+                    Input::Key { device, key, down: false, time } => {
+                        if let Some(keys) = held_by.get_mut(&device) {
+                            keys.remove(&key);
+                        }
+                        (vec![key], Some((Vec::new(), time)))
+                    }
+                    Input::Gone(device) => {
+                        let keys = held_by.remove(&device).unwrap_or_default();
+                        (keys.into_iter().collect(), None)
+                    }
+                };
+                let (mut hold_events, time) =
+                    time.unwrap_or_else(|| (Vec::new(), SystemTime::now()));
+                for key in released {
+                    if held_by.values().any(|keys| keys.contains(&key)) {
+                        continue;
+                    }
+                    held.remove(&key);
+                    let events = hold.release(key, now);
+                    let trigger = events
+                        .iter()
+                        .any(|e| matches!(e, HoldEvent::CapsLockReleased { .. }));
+                    if key == Key::KEY_CAPSLOCK && !trigger {
+                        send_caps(caps_lock::CapsEvent::Ignored);
+                    }
+                    hold_events.extend(events);
                 }
+                (hold_events, time)
             }
-            0 => {
-                // Key release.
-                held_keys.remove(&key);
-            }
-            _ => {} // Repeat (2) — ignore.
+            () = tick => (hold.tick(std::time::Instant::now()), SystemTime::now()),
+        };
+        for event in hold_events {
+            let action = match event {
+                HoldEvent::Start => HoldAction::Start,
+                HoldEvent::Stop => HoldAction::Stop,
+                HoldEvent::Cancel => HoldAction::Cancel,
+                HoldEvent::CapsLockPressed => {
+                    send_caps(caps_lock::CapsEvent::Pressed);
+                    continue;
+                }
+                HoldEvent::CapsLockReleased { tap } => {
+                    send_caps(caps_lock::CapsEvent::Released { tap });
+                    continue;
+                }
+            };
+            debug!(
+                "hold: {action:?} sent {} µs after the input event",
+                SystemTime::now()
+                    .duration_since(time)
+                    .unwrap_or_default()
+                    .as_micros()
+            );
+            let _ = cmd_tx.send(Command::Hold { action }).await;
         }
     }
 }
@@ -584,8 +844,16 @@ mod tests {
             speak: Some("Super+Shift+R".to_string()),
             recording: Some("Super+Shift+M".to_string()),
             next_profile: Some("Super+Shift+P".to_string()),
+            hold: Some("Super+Shift+H".to_string()),
+            hold_min_ms: 300,
+            caps_lock_hold: true,
+            mouse_device: Some("Logitech".to_string()),
         }
     }
+
+    /// The `[hotkeys]` fields that are settings, not bindings of
+    /// [`build_actions`]: push-to-talk is [`build_hold`]'s.
+    const NOT_ACTIONS: [&str; 4] = ["hold", "hold_min_ms", "caps_lock_hold", "mouse_device"];
 
     /// Every field of [`HotkeyConfig`] must be wired to a command in
     /// [`build_actions`]. Derived from serde rather than a hand-written count,
@@ -603,7 +871,7 @@ mod tests {
         let actions = build_actions(&config, &[], &[]);
         // `[hotkeys] recording` alone binds nothing in a build without the
         // recording feature, which warns that it is ignored.
-        let ignored = usize::from(!cfg!(feature = "recording"));
+        let ignored = usize::from(!cfg!(feature = "recording")) + NOT_ACTIONS.len();
         assert_eq!(
             actions.len(),
             fields - ignored,
@@ -768,6 +1036,96 @@ mod tests {
             Command::Agent { action: AgentAction::Toggle, name: Some(n), new: true, .. }
                 if n == "fresh"
         ));
+    }
+
+    /// `[hotkeys] hold` and `caps_lock_hold` are push-to-talk triggers, not
+    /// actions; an invalid `hold` is skipped; a section that leaves out
+    /// `hold_min_ms` gets 300 ms.
+    #[test]
+    fn hold_settings_build_the_push_to_talk_triggers() {
+        let config: HotkeyConfig =
+            toml::from_str("hold = \"MouseSide\"\ncaps_lock_hold = true\n").unwrap();
+        assert_eq!(config.hold_min_ms, 300);
+        assert_eq!(config.mouse_device, None);
+        assert!(build_actions(&config, &[], &[]).is_empty());
+        let hold = build_hold(&config);
+        let triggers: Vec<(Key, bool)> = hold
+            .triggers()
+            .iter()
+            .map(|t| (t.binding.trigger, t.caps_lock))
+            .collect();
+        assert_eq!(
+            triggers,
+            [(Key::BTN_SIDE, false), (Key::KEY_CAPSLOCK, true)]
+        );
+
+        for config in [
+            HotkeyConfig::default(),
+            HotkeyConfig {
+                hold: Some("D".to_string()),
+                ..Default::default()
+            },
+            HotkeyConfig {
+                hold: Some(" ".to_string()),
+                ..Default::default()
+            },
+        ] {
+            assert!(build_hold(&config).is_empty(), "{:?}", config.hold);
+        }
+    }
+
+    /// A device that goes away (unplugged mid-hold) releases the keys it
+    /// held, unless another device still holds the same key: the hold ends
+    /// instead of waiting for a release that never comes.
+    #[tokio::test]
+    async fn a_device_that_goes_away_releases_its_keys() {
+        let config: HotkeyConfig = toml::from_str("hold = \"MouseSide\"\n").unwrap();
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        tokio::spawn(dispatch(
+            Vec::new(),
+            build_hold(&config),
+            None,
+            event_rx,
+            cmd_tx,
+        ));
+        let press = |device, down| Input::Key {
+            device,
+            key: Key::BTN_SIDE,
+            down,
+            time: SystemTime::now(),
+        };
+        let mut next = || {
+            let cmd = cmd_rx.try_recv();
+            match cmd {
+                Ok(Command::Hold { action }) => Some(action),
+                _ => None,
+            }
+        };
+        let settle = || tokio::time::sleep(Duration::from_millis(20));
+
+        for input in [press(0, true), press(1, true), press(0, false)] {
+            event_tx.send(input).await.unwrap();
+        }
+        settle().await;
+        // Held on device 1 still: started, not ended.
+        assert_eq!(next(), Some(HoldAction::Start));
+        assert_eq!(next(), None);
+
+        event_tx.send(Input::Gone(1)).await.unwrap();
+        settle().await;
+        assert_eq!(next(), Some(HoldAction::Cancel));
+        assert_eq!(next(), None);
+    }
+
+    /// The mouse filter matches part of the name, any case; none matches all.
+    #[test]
+    fn mouse_device_matches_part_of_the_name_in_any_case() {
+        let name = "Logitech Wireless Mouse";
+        assert!(name_matches(name, None));
+        assert!(name_matches(name, Some("logitech")));
+        assert!(name_matches(name, Some("wireless mouse")));
+        assert!(!name_matches(name, Some("razer")));
     }
 
     fn key_set(keys: &[Key]) -> evdev::AttributeSet<Key> {

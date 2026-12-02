@@ -248,7 +248,7 @@ impl RecordingConfig {
 }
 
 /// Global hotkey configuration — key combos that trigger actions.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HotkeyConfig {
     /// Hotkey to toggle dictation (e.g. "Super+Shift+D").
     pub toggle: Option<String>,
@@ -264,6 +264,43 @@ pub struct HotkeyConfig {
     /// Hotkey to switch to the next config profile: base, then the
     /// profiles by name, wrapping (e.g. "Super+Shift+P").
     pub next_profile: Option<String>,
+    /// Push-to-talk: dictation records while this is held and is
+    /// transcribed on release (e.g. "ScrollLock" or "MouseSide").
+    pub hold: Option<String>,
+    /// A hold released sooner than this (ms) cancels instead of
+    /// transcribing. With `caps_lock_hold`, also how long Caps Lock must be
+    /// held before dictation starts.
+    #[serde(default = "default_hold_min_ms")]
+    pub hold_min_ms: u64,
+    /// X11 only: a tap on Caps Lock toggles caps as always, holding it is
+    /// push-to-talk (as `hold`) and leaves caps as it was.
+    #[serde(default)]
+    pub caps_lock_hold: bool,
+    /// Mouse-button hotkeys fire only from mice whose name contains this
+    /// (any case). Unset: every mouse.
+    pub mouse_device: Option<String>,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            toggle: None,
+            cancel: None,
+            command: None,
+            speak: None,
+            recording: None,
+            next_profile: None,
+            hold: None,
+            hold_min_ms: default_hold_min_ms(),
+            caps_lock_hold: false,
+            mouse_device: None,
+        }
+    }
+}
+
+/// `[hotkeys] hold_min_ms`: shorter than a deliberate hold, longer than a tap.
+fn default_hold_min_ms() -> u64 {
+    300
 }
 
 /// Recording-lifecycle hooks. `media_auto_pause` pauses the MPRIS players
@@ -2725,6 +2762,7 @@ impl Config {
                 #[cfg(feature = "recording")]
                 ("[hotkeys] recording", &hotkeys.recording),
                 ("[hotkeys] next_profile", &hotkeys.next_profile),
+                ("[hotkeys] hold", &hotkeys.hold),
             ] {
                 if let Some(spec) = value {
                     binding_sources.push((label.to_string(), spec.as_str()));
@@ -4973,6 +5011,17 @@ mod tests {
                 ["[hotkeys] toggle", "[hotkeys] speak"],
             ),
             (
+                "hold against toggle, a mouse button",
+                Some(HotkeyConfig {
+                    toggle: Some("MouseSide".to_string()),
+                    hold: Some("BTN_SIDE".to_string()),
+                    ..Default::default()
+                }),
+                vec![],
+                vec![],
+                ["[hotkeys] toggle", "[hotkeys] hold"],
+            ),
+            (
                 "against an agent",
                 Some(HotkeyConfig {
                     toggle: Some("Super+Shift+J".to_string()),
@@ -6076,6 +6125,8 @@ mod tests {
                     speak: Some("Super+Shift+R".to_string()),
                     recording: Some("Super+Shift+M".to_string()),
                     next_profile: None,
+                    hold: Some("Super+Shift+H".to_string()),
+                    ..Default::default()
                 }),
                 vec![
                     llm_command("german", "Super+Shift+T"),

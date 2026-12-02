@@ -77,6 +77,29 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
   combo both fire, and whisrs warns at startup. Keys are
   [physical positions](troubleshooting.md#hotkey-keys-are-physical-positions-not-layout-characters),
   not the characters of your layout.
+- A mouse button works as the key, alone or with modifiers: `MouseMiddle`, `MouseSide` and
+  `MouseExtra` (the thumb buttons of most mice), `MouseForward`, `MouseBack`. Buttons are not
+  grabbed either: their own action still happens. The thumb buttons are the better choice,
+  since outside a browser (Back, Forward) they usually do nothing, while a middle click
+  pastes the selection on X11 and in many Wayland apps. `mouse_device` limits button
+  hotkeys to mice whose name contains it (`libinput list-devices` shows the names).
+
+### Push-to-talk
+
+`hold` dictates while its key or button is held: the press starts, the release stops and
+transcribes. A release within `hold_min_ms` (300 ms) cancels instead, so a stray click types
+nothing. Any other key pressed while it is held makes it a shortcut and cancels it.
+
+```toml
+[hotkeys]
+hold = "MouseSide"
+```
+
+On X11, `caps_lock_hold = true` makes Caps Lock push-to-talk too: a tap switches caps as
+always, a hold past `hold_min_ms` dictates and leaves caps as it was (on while held), even if
+the keymap changes meanwhile. It works with `caps:none` too, and when an XKB option maps
+Caps Lock to another key, holding it dictates and its own action is left alone.
+On Wayland whisrsd logs an error at startup and leaves Caps Lock unbound.
 
 ## Typing
 

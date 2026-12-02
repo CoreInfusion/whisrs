@@ -7,16 +7,16 @@
    │   Vocabulary              speak               not set                            │
    │   Replacements            recording           Alt+Shift+M                        │
    │   Typing                  next_profile        not set                            │
-   │   Hotkeys                 Agents ──────────────────────────────────────────────  │
-   │   Overlay               ▌ jarvis              Super+J                            │
-   │   Read aloud (TTS)        jarvis new session  not set                            │
-   │   Agents  1                                                                      │
-   │   LLM                     The hotkey of agent jarvis: records a voice turn for   │
-   │   LLM commands            this agent. Its other settings are under Agents.       │
-   │   Recording                                                                      │
+   │   Hotkeys                 hold                not set                            │
+   │   Overlay                 hold min            300 ms                             │
+   │   Read aloud (TTS)        caps lock hold      off                                │
+   │   Agents  1               mouse device        every mouse                        │
+   │   LLM                     Agents ──────────────────────────────────────────────  │
+   │   LLM commands          ▌ jarvis              Super+J                            │
+   │   Recording               jarvis new session  not set                            │
    │   Hooks                                                                          │
-   │                                                                                  │
-   │                                                                                  │
+   │                           The hotkey of agent jarvis: records a voice turn for   │
+   │                           this agent. Its other settings are under Agents.       │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │
