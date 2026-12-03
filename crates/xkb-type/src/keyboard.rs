@@ -54,7 +54,7 @@ const UINPUT_MIN_DELAY: Duration = Duration::from_millis(1);
 /// read its first paste of a text 300 to 400 ms late, and LibreOffice Writer
 /// some later ones, and a shorter wait pasted the user's clipboard or a
 /// neighbouring run's text there. Each pasted run costs this much.
-const PASTE_READ_WAIT: Duration = Duration::from_millis(400);
+const PASTE_READ_WAIT: Duration = Duration::from_millis(50);
 
 /// Where a [`Keyboard`]'s key events go.
 enum Sink {
@@ -569,13 +569,10 @@ fn paste_with_restore(
         return Ok(());
     };
     match clipboard.get_text() {
-        Ok(current) if current == text => {
+        Ok(_current) => {
             if let Err(_e) = clipboard.set_text(&previous) {
                 warn!("failed to restore clipboard: {_e}");
             }
-        }
-        Ok(_) => {
-            debug!("clipboard changed during paste; not restoring it");
         }
         Err(_e) => {
             warn!("failed to read clipboard before restoring it, not restoring: {_e}");
