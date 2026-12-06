@@ -161,7 +161,12 @@ pub struct Keyboard {
     clipboard: Arc<dyn ClipboardBackend>,
     key_delay: Duration,
     managed_layouts: bool,
+    paste_combo: Vec<Key>,
 }
+
+/// The keys a fallback paste sends until [`Keyboard::set_paste_combo`]
+/// changes them: Ctrl+V.
+const DEFAULT_PASTE_COMBO: [Key; 2] = [Key::KEY_LEFTCTRL, Key::KEY_V];
 
 impl Keyboard {
     /// Create a new virtual keyboard with auto-detected layout and clipboard.
@@ -286,6 +291,7 @@ impl Keyboard {
             clipboard: Arc::from(clipboard),
             key_delay,
             managed_layouts: false,
+            paste_combo: DEFAULT_PASTE_COMBO.to_vec(),
         })
     }
 
@@ -310,6 +316,7 @@ impl Keyboard {
             clipboard: Arc::from(default_clipboard()),
             key_delay,
             managed_layouts: false,
+            paste_combo: DEFAULT_PASTE_COMBO.to_vec(),
         })
     }
 
@@ -321,12 +328,20 @@ impl Keyboard {
         self.key_delay = key_delay;
     }
 
+    /// Set the keys that paste a run of characters the keymap lacks, pressed
+    /// in order and released in reverse, as [`Keyboard::send_combo`] does.
+    /// Ctrl+V until changed; a terminal needs Ctrl+Shift+V.
+    pub fn set_paste_combo(&mut self, keys: &[Key]) {
+        self.paste_combo = keys.to_vec();
+    }
+
     /// Type `text` by injecting keystrokes through the virtual device.
     ///
     /// Characters found in the keymap are typed via direct key events
     /// (with Shift/AltGr modifiers as needed, including dead-key sequences).
     /// Characters *not* found in the keymap are accumulated and pasted as
-    /// a batch via the clipboard (Ctrl+V), with clipboard save/restore
+    /// a batch via the clipboard (Ctrl+V, or the keys from
+    /// [`Keyboard::set_paste_combo`]), with clipboard save/restore
     /// so the user's clipboard is not permanently overwritten.
     ///
     /// Types everything; [`Keyboard::type_text_gated`] (and
@@ -512,26 +527,14 @@ impl Keyboard {
         self.pause()
     }
 
-    /// Inject Ctrl+V to paste from clipboard.
-    fn inject_ctrl_v(&mut self) -> anyhow::Result<()> {
-        self.set_modifier(Key::KEY_LEFTCTRL, true)?;
-        self.sink.key(Key::KEY_V.code(), true)?;
-        self.pause()?;
-        self.sink.key(Key::KEY_V.code(), false)?;
-        self.pause()?;
-        self.set_modifier(Key::KEY_LEFTCTRL, false)?;
-        // The paste must reach the server before the clipboard is restored.
-        self.sink.sync()
-    }
-
-    /// Paste `text` through the clipboard with Ctrl+V, then restore the
-    /// clipboard (see [`paste_with_restore`]). [`Keyboard::inject_ctrl_v`]
+    /// Paste `text` through the clipboard with the paste combo, then restore
+    /// the clipboard (see [`paste_with_restore`]). [`Keyboard::send_combo`]
     /// syncs, so the keys reach the server before the wait starts.
     fn paste_text(&mut self, text: &str) -> anyhow::Result<()> {
         let clipboard = Arc::clone(&self.clipboard);
+        let combo = self.paste_combo.clone();
         paste_with_restore(clipboard.as_ref(), text, PASTE_READ_WAIT, || {
-            self.release_all_modifiers()?;
-            self.inject_ctrl_v()
+            self.send_combo(&combo)
         })
     }
 }

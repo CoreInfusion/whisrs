@@ -195,10 +195,10 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         // Sequenced by the batcher awaiting each sink call, so a plain
         // atomic is enough to carry the flag into the 'static sink futures.
         let focused = Arc::new(AtomicBool::new(false));
-        // Whether the target is a terminal, resolved at most once per session
-        // and only when a delta first holds a line break to fold, so a session
-        // without one never reads the window class (see
-        // `fold_line_breaks_at_terminal`).
+        // Whether the target is a terminal, resolved once per session, at the
+        // first delta typed: it folds line breaks (see
+        // `fold_line_breaks_at_terminal`) and picks the shortcut for what the
+        // keyboard pastes.
         let at_terminal = Arc::new(std::sync::OnceLock::<bool>::new());
         let terminal_classes = Arc::new(terminal_classes);
         let full_text = run_typing_batcher(
@@ -231,15 +231,14 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                             }
                         }
 
+                        let at_terminal = *at_terminal.get_or_init(|| {
+                            is_terminal_window(
+                                tracker.get_focused_window_class().as_deref(),
+                                &terminal_classes,
+                            )
+                        });
                         if let Some(folded) =
-                            owned(fold_line_breaks_at_terminal(&text_to_type, || {
-                                *at_terminal.get_or_init(|| {
-                                    is_terminal_window(
-                                        tracker.get_focused_window_class().as_deref(),
-                                        &terminal_classes,
-                                    )
-                                })
-                            }))
+                            owned(fold_line_breaks_at_terminal(&text_to_type, at_terminal))
                         {
                             warn!(
                                 "folded line breaks in dictation: the focused window is a terminal"
@@ -254,8 +253,14 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                         // until it is released or the session is cancelled.
                         let delta = text_to_type.clone();
                         match tokio::task::spawn_blocking(move || {
-                            deliver_streaming_delta(&delta, keys, &cancel, &modifier_waits)
-                                .map(|delivery| (delivery, delta))
+                            deliver_streaming_delta(
+                                &delta,
+                                at_terminal,
+                                keys,
+                                &cancel,
+                                &modifier_waits,
+                            )
+                            .map(|delivery| (delivery, delta))
                         })
                         .await
                         {
@@ -1383,41 +1388,28 @@ pub(crate) async fn process_recording_batch(
     }
 
     // Inject the text at the cursor — type keystrokes, or paste via the
-    // clipboard when `[input] paste = true` (layout-independent).
-    let terminal_classes = &context.config.input.terminal_classes;
-    let is_terminal = if paste {
-        is_terminal_window(
+    // clipboard when `[input] paste = true` (layout-independent). A terminal
+    // gets Ctrl+Shift+V for either paste: `paste = true`, or a character the
+    // keyboard layout lacks while typing. Under `clipboard_only` nothing is
+    // injected, so the window class is not read.
+    let is_terminal = !clipboard_only
+        && is_terminal_window(
             context.window_tracker.get_focused_window_class().as_deref(),
-            terminal_classes,
-        )
-    } else {
-        false
-    };
+            &context.config.input.terminal_classes,
+        );
 
     // No line break reaches a terminal, where it would be an Enter: a
     // transcript holds one only when `[deepgram] paragraphs` asks for it, and
     // with `llm_post_process` a steered model could otherwise add one on
-    // every dictation. The class is
-    // only read for text that has a line break to fold (and reused when
-    // `paste` already read it). Under `clipboard_only` nothing is typed, so
-    // nothing is folded. `outcome.text` takes the sanitized, folded form so
-    // history records what was typed.
+    // every dictation. Under `clipboard_only` nothing is typed, so nothing is
+    // folded. `outcome.text` takes the sanitized, folded form so history
+    // records what was typed.
     let mut outcome = outcome;
     if let Some(sanitized) = owned(sanitize_for_injection(&outcome.text)) {
         outcome.text = sanitized;
     }
     if !clipboard_only {
-        let at_terminal = || {
-            if paste {
-                is_terminal
-            } else {
-                is_terminal_window(
-                    context.window_tracker.get_focused_window_class().as_deref(),
-                    terminal_classes,
-                )
-            }
-        };
-        if let Some(folded) = owned(fold_line_breaks_at_terminal(&outcome.text, at_terminal)) {
+        if let Some(folded) = owned(fold_line_breaks_at_terminal(&outcome.text, is_terminal)) {
             if types_paragraphs(&context.config) {
                 debug!("folded paragraph breaks: the focused window is a terminal");
             } else {
@@ -1778,7 +1770,7 @@ pub(crate) mod tests {
     async fn typing_batcher_returns_the_sanitized_text_the_sink_handed_on() {
         let (text_tx, _cancel, typed, batcher) =
             spawn_test_batcher_with(StreamText::Phrases, |text| {
-                crate::injection::fold_line_breaks_at_terminal(text, || true).into_owned()
+                crate::injection::fold_line_breaks_at_terminal(text, true).into_owned()
             });
 
         text_tx.send("ls\u{1b}\r\nrm x".to_string()).await.unwrap();
