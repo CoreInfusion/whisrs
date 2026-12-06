@@ -5469,7 +5469,7 @@ mod tests {
             ]
         );
         // The cursor passes over the headings, both ways.
-        to_path(&mut fixture, "hotkeys.hold");
+        to_path(&mut fixture, "hotkeys.caps_lock_hold");
         press(&mut fixture.app, "j");
         let screen = &fixture.app.config;
         assert!(matches!(
@@ -5480,7 +5480,7 @@ mod tests {
         let screen = &fixture.app.config;
         assert!(matches!(
             screen.items().get(screen.view().cursor()),
-            Some(Item::Field { path, .. }) if path == "hotkeys.hold"
+            Some(Item::Field { path, .. }) if path == "hotkeys.caps_lock_hold"
         ));
     }
 

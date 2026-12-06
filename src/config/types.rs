@@ -267,6 +267,10 @@ pub struct HotkeyConfig {
     /// Push-to-talk: dictation records while this is held and is
     /// transcribed on release (e.g. "ScrollLock").
     pub hold: Option<String>,
+    /// X11 only: a tap on Caps Lock toggles caps as always, holding it is
+    /// push-to-talk (as `hold`) and leaves caps as it was.
+    #[serde(default)]
+    pub caps_lock_hold: bool,
 }
 
 /// Recording-lifecycle hooks. `media_auto_pause` pauses the MPRIS players
@@ -6092,6 +6096,7 @@ mod tests {
                     recording: Some("Super+Shift+M".to_string()),
                     next_profile: None,
                     hold: Some("Super+Shift+H".to_string()),
+                    caps_lock_hold: false,
                 }),
                 vec![
                     llm_command("german", "Super+Shift+T"),

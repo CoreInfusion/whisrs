@@ -3,8 +3,8 @@
    │                                                    │
    │   Hotkeys                                          │
    │                                                    │
-   │   next_profile        not set                      │
    │   hold                not set                      │
+   │   caps lock hold      off                          │
    │   Agents ────────────────────────────────────────  │
    │ ▌ jarvis              Super+J                      │
    │                                                    │

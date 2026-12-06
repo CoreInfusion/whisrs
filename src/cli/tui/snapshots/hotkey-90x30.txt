@@ -1,16 +1,16 @@
    ╭──────────────────────────────────────────────────────────────────────────────────╮
    │ whisrs ▁▃▅▃▁                                                         config · ●  │
    │                                                                                  │
-   │   General               ▌ toggle        Alt+D                                    │
-   │   Backend & keys          cancel        not set                                  │
-   │   Audio                   command       not set                                  │
-   │   Vocabulary              speak         not set                                  │
-   │   Replacements            recording     Alt+Shift+M                              │
-   │   Typing                  next_profile  not set                                  │
-   │   Hotkeys                 hold          not set                                  │
-   │   Overlay                                                                        │
-   │   Read aloud (TTS)        Start and stop dictation. Most setups bind whisrs      │
-   │   Agents     ┏ toggle hotkey ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓              │
+   │   General               ▌ toggle          Alt+D                                  │
+   │   Backend & keys          cancel          not set                                │
+   │   Audio                   command         not set                                │
+   │   Vocabulary              speak           not set                                │
+   │   Replacements            recording       Alt+Shift+M                            │
+   │   Typing                  next_profile    not set                                │
+   │   Hotkeys                 hold            not set                                │
+   │   Overlay                 caps lock hold  off                                    │
+   │   Read aloud (TTS)                                                               │
+   │   Agents     ┏ toggle hotkey ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓d whisrs      │
    │   LLM        ┃ ▌ modifiers   [x] Super [ ] Ctrl [x] Alt [ ] Shift ┃              │
    │   LLM command┃   key         D                                    ┃              │
    │   Recording  ┃   result      Super+Alt+D                          ┃              │
