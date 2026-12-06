@@ -18,7 +18,7 @@ use whisrs::audio::capture::AudioCaptureHandle;
 use whisrs::llm;
 use whisrs::state::StateMachine;
 use whisrs::transcription::TranscriptionBackend;
-use whisrs::window::WindowTracker;
+use whisrs::window::{FocusedWindow, WindowTracker};
 use whisrs::{Config, State};
 
 use crate::agent::AgentRuntime;
@@ -58,8 +58,8 @@ pub(crate) struct AgentRecordingContext {
 pub(crate) struct DaemonState {
     pub(crate) state_machine: StateMachine,
     pub(crate) audio_capture: Option<AudioCaptureHandle>,
-    /// The window that was focused when recording started.
-    pub(crate) recording_window_id: Option<String>,
+    /// The window that was focused when recording started, with its class.
+    pub(crate) recording_window: Option<FocusedWindow>,
     /// Handle to the background streaming pipeline (if active).
     pub(crate) streaming_task: Option<tokio::task::JoinHandle<Result<String>>>,
     /// Cancel flag for the active streaming pipeline.
@@ -119,7 +119,7 @@ impl DaemonState {
         Self {
             state_machine: StateMachine::new(),
             audio_capture: None,
-            recording_window_id: None,
+            recording_window: None,
             streaming_task: None,
             streaming_cancel: None,
             recording_started_at: None,

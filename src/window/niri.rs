@@ -6,7 +6,7 @@ use anyhow::Context;
 use serde::Deserialize;
 use tracing::debug;
 
-use super::WindowTracker;
+use super::{FocusedWindow, WindowTracker};
 
 /// Window tracker for the Niri compositor.
 ///
@@ -77,24 +77,23 @@ impl WindowTracker for NiriTracker {
     }
 
     fn get_focused_window_class(&self) -> Option<String> {
-        let focused_window = match query_focused_window() {
-            Ok(focused_window) => focused_window,
+        match query_focused_window() {
+            Ok(focused_window) => class_of(focused_window.app_id),
             Err(err) => {
                 debug!("niri focused window class: query failed: {err}");
-                return None;
-            }
-        };
-
-        match focused_window.app_id.filter(|app_id| !app_id.is_empty()) {
-            Some(app_id) => {
-                debug!("niri focused window class: {app_id}");
-                Some(app_id)
-            }
-            None => {
-                debug!("niri focused window class: empty (no app_id reported)");
                 None
             }
         }
+    }
+
+    /// One `niri msg --json focused-window` run for both.
+    fn get_focused_window_and_class(&self) -> anyhow::Result<FocusedWindow> {
+        let focused_window = query_focused_window()?;
+        debug!("niri focused window id: {}", focused_window.id);
+        Ok(FocusedWindow {
+            id: focused_window.id.to_string(),
+            class: class_of(focused_window.app_id),
+        })
     }
 
     fn focus_window(&self, id: &str) -> anyhow::Result<()> {
@@ -115,6 +114,20 @@ impl WindowTracker for NiriTracker {
         }
 
         Ok(())
+    }
+}
+
+/// The `app_id`, `None` when it is missing or empty.
+fn class_of(app_id: Option<String>) -> Option<String> {
+    match app_id.filter(|app_id| !app_id.is_empty()) {
+        Some(app_id) => {
+            debug!("niri focused window class: {app_id}");
+            Some(app_id)
+        }
+        None => {
+            debug!("niri focused window class: empty (no app_id reported)");
+            None
+        }
     }
 }
 

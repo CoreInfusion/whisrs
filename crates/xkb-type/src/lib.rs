@@ -169,6 +169,11 @@ pub trait KeyInjector: Send {
 
     /// Set the inter-event delay used between injected key events.
     fn set_key_delay(&mut self, delay: std::time::Duration);
+
+    /// Set the keys that paste a run of characters the backend cannot type
+    /// (Ctrl+V until changed; a terminal needs Ctrl+Shift+V). A backend that
+    /// never pastes ignores it (the default).
+    fn set_paste_combo(&mut self, _keys: &[evdev::Key]) {}
 }
 
 impl KeyInjector for Keyboard {
@@ -190,6 +195,10 @@ impl KeyInjector for Keyboard {
 
     fn set_key_delay(&mut self, delay: std::time::Duration) {
         Keyboard::set_key_delay(self, delay)
+    }
+
+    fn set_paste_combo(&mut self, keys: &[evdev::Key]) {
+        Keyboard::set_paste_combo(self, keys)
     }
 }
 

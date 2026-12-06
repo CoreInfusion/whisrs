@@ -3,7 +3,7 @@
 use swayipc::Connection;
 use tracing::debug;
 
-use super::WindowTracker;
+use super::{FocusedWindow, WindowTracker};
 
 /// Window tracker for Sway (and i3 with sway-compatible IPC).
 ///
@@ -75,6 +75,23 @@ impl WindowTracker for SwayTracker {
                 None
             }
         }
+    }
+
+    /// One tree read for both.
+    fn get_focused_window_and_class(&self) -> anyhow::Result<FocusedWindow> {
+        let mut conn = Connection::new().map_err(|e| anyhow::anyhow!("sway IPC connect: {e}"))?;
+        let tree = conn
+            .get_tree()
+            .map_err(|e| anyhow::anyhow!("sway get_tree: {e}"))?;
+        let Some(node) = find_focused(&tree) else {
+            anyhow::bail!("no focused window found in sway tree");
+        };
+        let class = class_from_node(node);
+        debug!("sway focused window con_id: {}, class: {class:?}", node.id);
+        Ok(FocusedWindow {
+            id: node.id.to_string(),
+            class,
+        })
     }
 
     fn focus_window(&self, id: &str) -> anyhow::Result<()> {

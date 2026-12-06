@@ -9,12 +9,13 @@ use whisrs::audio::capture::{AudioCaptureHandle, SAMPLE_RATE};
 use whisrs::audio::feedback;
 use whisrs::llm;
 use whisrs::state::{Action, StateMachine};
+use whisrs::window::FocusedWindow;
 use whisrs::{Config, Response, State};
 
 use crate::context::{CommandModeContext, DaemonContext, DaemonState, LlmCommandContext};
 use crate::injection::{
     clear_line_and_inject, inject_text, is_terminal_class, notify_copied_for_held_modifier,
-    prepare_llm_injection, Injection, KeystrokeSettings, LlmInjection,
+    prepare_llm_injection, terminal_check, Injection, KeystrokeSettings, LlmInjection,
 };
 use crate::notify::{send_notification, truncate_preview};
 use crate::pipeline::{
@@ -160,20 +161,20 @@ fn claim_command_mode_session(
 /// window, start time).
 ///
 /// Same gating as [`claim_command_mode_session`]: a stale background that
-/// bails must not strip `audio_capture` / `recording_window_id` /
+/// bails must not strip `audio_capture` / `recording_window` /
 /// `recording_started_at` from a just-started new session.
 fn claim_llm_command_session(
     ds: &mut DaemonState,
 ) -> Option<(
     LlmCommandContext,
-    Option<String>,
+    Option<FocusedWindow>,
     Option<std::time::Instant>,
 )> {
     let ctx = claim_session(&mut ds.state_machine, &mut ds.llm_command)?;
     ds.audio_capture.take(); // ensure capture is dropped
-    let window_id = ds.recording_window_id.take();
+    let window = ds.recording_window.take();
     let started_at = ds.recording_started_at.take();
-    Some((ctx, window_id, started_at))
+    Some((ctx, window, started_at))
 }
 
 /// Command mode toggle: first call copies selection and starts recording,
@@ -774,8 +775,8 @@ async fn llm_command_start(
 
     // Capture focused window before recording, like plain dictation — the
     // result is typed at the cursor, not pasted over a selection.
-    let window_id = match context.window_tracker.get_focused_window() {
-        Ok(id) => Some(id),
+    let window = match context.window_tracker.get_focused_window_and_class() {
+        Ok(window) => Some(window),
         Err(e) => {
             warn!("failed to capture focused window: {e}");
             None
@@ -813,7 +814,7 @@ async fn llm_command_start(
             };
         }
         ds.audio_capture = Some(capture);
-        ds.recording_window_id = window_id;
+        ds.recording_window = window;
         ds.recording_started_at = Some(std::time::Instant::now());
         // Prefer a runtime override set via `set_hotkey`; else the configured
         // instruction.
@@ -880,7 +881,7 @@ async fn llm_command_background(
         claim_llm_command_session(&mut ds)
     };
 
-    let Some((cmd_ctx, window_id, recording_started_at)) = claimed else {
+    let Some((cmd_ctx, window, recording_started_at)) = claimed else {
         // Cancelled: `handle_cancel` already moved the machine to Idle (its
         // dispatcher broadcasts the state and it resets the overlay level),
         // so there is nothing to finalize — the recording is discarded.
@@ -892,7 +893,7 @@ async fn llm_command_background(
     if let Err(e) = llm_command_background_inner(
         &all_samples,
         cmd_ctx,
-        window_id,
+        window,
         recording_started_at,
         &context,
     )
@@ -929,7 +930,7 @@ async fn llm_command_background(
 async fn llm_command_background_inner(
     all_samples: &[i16],
     cmd_ctx: LlmCommandContext,
-    window_id: Option<String>,
+    window: Option<FocusedWindow>,
     recording_started_at: Option<std::time::Instant>,
     context: &DaemonContext,
 ) -> Result<()> {
@@ -976,7 +977,7 @@ async fn llm_command_background_inner(
     // the target in that mode, so an `is_terminal` read off whatever window
     // has focus now changes nothing.
     if !clipboard_only {
-        if let Some(wid) = &window_id {
+        if let Some(wid) = window.as_ref().map(|w| &w.id) {
             if let Err(e) = context.window_tracker.focus_window(wid) {
                 warn!("failed to restore window focus: {e}");
             } else {
@@ -990,12 +991,15 @@ async fn llm_command_background_inner(
     // returns `None` on GNOME (would need a Shell extension) and on KWin
     // (would need the `org_kde_plasma_window_management` Wayland protocol),
     // so this stays false there and a terminal is treated as an
-    // ordinary target.
-    let is_terminal = context
-        .window_tracker
-        .get_focused_window_class()
-        .map(|c| is_terminal_class(&c, &context.config.input.terminal_classes))
-        .unwrap_or(false);
+    // ordinary target. Read off the class captured with the window when there
+    // is one.
+    let terminal_classes = &context.config.input.terminal_classes;
+    let is_terminal = *terminal_check(window.as_ref(), terminal_classes).get_or_init(|| {
+        context
+            .window_tracker
+            .get_focused_window_class()
+            .is_some_and(|c| is_terminal_class(&c, terminal_classes))
+    });
 
     let duration_secs = recording_started_at
         .map(|t| t.elapsed().as_secs_f64())
@@ -1144,6 +1148,14 @@ mod tests {
         assert_eq!(ctx, Some("ctx"), "a bail must not consume the context slot");
     }
 
+    /// A captured source window with no class.
+    fn window(id: &str) -> FocusedWindow {
+        FocusedWindow {
+            id: id.to_string(),
+            class: None,
+        }
+    }
+
     /// Build a `DaemonState` in the residual-steal-window scenario: an
     /// llm-command session was cancelled (`handle_cancel` took the context
     /// and capture, machine → Idle), then a NEW plain dictation started and
@@ -1160,7 +1172,7 @@ mod tests {
 
         // New dictation starts before the stale task wakes.
         ds.state_machine.transition(Action::Toggle).unwrap();
-        ds.recording_window_id = Some("0xnew".to_string());
+        ds.recording_window = Some(window("0xnew"));
         ds.recording_started_at = Some(std::time::Instant::now());
         ds.session_language = Some("pl".to_string());
         // In real life `audio_capture` now holds the new session's live
@@ -1191,7 +1203,7 @@ mod tests {
             assert!(!claim(&mut ds), "{name}");
 
             assert_eq!(ds.state_machine.state(), State::Recording, "{name}");
-            assert_eq!(ds.recording_window_id.as_deref(), Some("0xnew"), "{name}");
+            assert_eq!(ds.recording_window, Some(window("0xnew")), "{name}");
             assert_eq!(ds.recording_started_at, started_at, "{name}");
             assert_eq!(ds.session_language.as_deref(), Some("pl"), "{name}");
             assert!(ds.audio_capture.is_none(), "{name}");
@@ -1210,18 +1222,18 @@ mod tests {
             instruction: "translate to German".to_string(),
             llm_config: Default::default(),
         });
-        ds.recording_window_id = Some("0xmine".to_string());
+        ds.recording_window = Some(window("0xmine"));
         ds.recording_started_at = Some(std::time::Instant::now());
 
-        let (ctx, window_id, started_at) =
+        let (ctx, claimed_window, started_at) =
             claim_llm_command_session(&mut ds).expect("live session must be claimed");
 
         assert_eq!(ctx.name, "german");
-        assert_eq!(window_id.as_deref(), Some("0xmine"));
+        assert_eq!(claimed_window, Some(window("0xmine")));
         assert!(started_at.is_some());
         assert_eq!(ds.state_machine.state(), State::Transcribing);
         assert!(ds.llm_command.is_none());
-        assert!(ds.recording_window_id.is_none());
+        assert!(ds.recording_window.is_none());
         assert!(ds.recording_started_at.is_none());
     }
 

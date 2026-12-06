@@ -4821,7 +4821,7 @@ mod tests {
         "feedback::play_start(",
         "capture_selection(",
         "acquire_selected_text(",
-        "get_focused_window(",
+        "get_focused_window_and_class(",
         "command_mode_start(",
         "llm_command_start(",
     ];

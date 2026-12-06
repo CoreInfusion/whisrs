@@ -45,7 +45,7 @@ use whisrs::transcription::{
     http_status, needs_space_between, transcription_prompt, StreamText, TranscriptionBackend,
     TranscriptionConfig,
 };
-use whisrs::window::WindowTracker;
+use whisrs::window::{FocusedWindow, WindowTracker};
 use whisrs::{Config, State};
 use xkb_type::ClipboardBackend;
 
@@ -53,8 +53,8 @@ use crate::context::{DaemonContext, DaemonState, StateBus};
 use crate::factory::get_model_for_backend;
 use crate::injection::{
     deliver_streaming_delta, fold_line_breaks_at_terminal, inject_text, is_terminal_window,
-    notify_copied_for_held_modifier, sanitize_for_injection, Injection, KeystrokeSettings,
-    ModifierWaitTracker, StreamingDelivery,
+    notify_copied_for_held_modifier, sanitize_for_injection, terminal_check, Injection,
+    KeystrokeSettings, ModifierWaitTracker, StreamingDelivery,
 };
 use crate::notify::{send_notification, truncate_preview};
 
@@ -85,7 +85,7 @@ pub(crate) struct StreamingPipelineParams {
 
     // Per-session values captured when recording started.
     pub(crate) config: TranscriptionConfig,
-    pub(crate) window_id: Option<String>,
+    pub(crate) window: Option<FocusedWindow>,
     pub(crate) language: String,
 
     // Config snapshot taken at spawn time.
@@ -125,7 +125,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         state_tx,
         cancel_flag,
         config,
-        window_id,
+        window,
         language,
         notify,
         overlay_enabled,
@@ -177,7 +177,7 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
     // Spawn a task that batches and types text as it arrives.
     // We collect deltas for a short window to avoid creating a new virtual
     // keyboard for every single word delta from the streaming API.
-    let wid = window_id.clone();
+    let wid = window.as_ref().map(|w| w.id.clone());
     let typing_cancel = Arc::clone(&cancel_flag);
     // Second handle on the same flag: `typing_cancel` is moved into the
     // batcher, and the clipboard write below still has to know whether the
@@ -195,11 +195,11 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
         // Sequenced by the batcher awaiting each sink call, so a plain
         // atomic is enough to carry the flag into the 'static sink futures.
         let focused = Arc::new(AtomicBool::new(false));
-        // Whether the target is a terminal, resolved at most once per session
-        // and only when a delta first holds a line break to fold, so a session
-        // without one never reads the window class (see
-        // `fold_line_breaks_at_terminal`).
-        let at_terminal = Arc::new(std::sync::OnceLock::<bool>::new());
+        // Whether the target is a terminal: from the class captured with the
+        // window, else resolved at most once per session and only when a
+        // delta first holds a line break to fold, so a session without one
+        // never reads the window class (see `fold_line_breaks_at_terminal`).
+        let at_terminal = Arc::new(terminal_check(window.as_ref(), &terminal_classes));
         let terminal_classes = Arc::new(terminal_classes);
         let full_text = run_typing_batcher(
             text_rx,
@@ -252,10 +252,21 @@ pub(crate) async fn run_streaming_pipeline(params: StreamingPipelineParams) -> R
                         // paste per delta would thrash the clipboard. A held
                         // modifier pauses the delta before its next key, uncapped,
                         // until it is released or the session is cancelled.
+                        //
+                        // What the keyboard pastes (a character the layout
+                        // lacks) goes in with the terminal's shortcut when the
+                        // check above has an answer; it is not read for this.
+                        let at_terminal = at_terminal.get().copied().unwrap_or(false);
                         let delta = text_to_type.clone();
                         match tokio::task::spawn_blocking(move || {
-                            deliver_streaming_delta(&delta, keys, &cancel, &modifier_waits)
-                                .map(|delivery| (delivery, delta))
+                            deliver_streaming_delta(
+                                &delta,
+                                at_terminal,
+                                keys,
+                                &cancel,
+                                &modifier_waits,
+                            )
+                            .map(|delivery| (delivery, delta))
                         })
                         .await
                         {
@@ -1330,7 +1341,7 @@ pub(crate) async fn apply_llm_post_process(
 /// config default) captured when recording started.
 pub(crate) async fn process_recording_batch(
     capture: Option<AudioCaptureHandle>,
-    window_id: Option<&str>,
+    window: Option<&FocusedWindow>,
     context: &DaemonContext,
     language: &str,
 ) -> Result<DictationOutcome> {
@@ -1373,7 +1384,7 @@ pub(crate) async fn process_recording_batch(
     // the old window would only yank focus away from wherever the user moved
     // to (and burn 100 ms doing it). Matches the streaming path's refocus gate.
     if !clipboard_only {
-        if let Some(wid) = window_id {
+        if let Some(wid) = window.map(|w| w.id.as_str()) {
             if let Err(e) = context.window_tracker.focus_window(wid) {
                 warn!("failed to restore window focus: {e}");
             } else {
@@ -1383,21 +1394,28 @@ pub(crate) async fn process_recording_batch(
     }
 
     // Inject the text at the cursor — type keystrokes, or paste via the
-    // clipboard when `[input] paste = true` (layout-independent).
+    // clipboard when `[input] paste = true` (layout-independent). Whether the
+    // target is a terminal comes from the class captured with the window;
+    // without one, the focused window's class is read when `paste` needs it.
     let terminal_classes = &context.config.input.terminal_classes;
-    let is_terminal = if paste {
-        is_terminal_window(
-            context.window_tracker.get_focused_window_class().as_deref(),
-            terminal_classes,
-        )
-    } else {
-        false
+    let terminal = terminal_check(window, terminal_classes);
+    let at_terminal = || {
+        *terminal.get_or_init(|| {
+            is_terminal_window(
+                context.window_tracker.get_focused_window_class().as_deref(),
+                terminal_classes,
+            )
+        })
     };
+    if paste {
+        // `paste = true` picks its shortcut by it, whatever the text.
+        at_terminal();
+    }
 
     // No line break reaches a terminal, where it would be an Enter: a
     // transcript holds one only when `[deepgram] paragraphs` asks for it, and
     // with `llm_post_process` a steered model could otherwise add one on
-    // every dictation. The class is
+    // every dictation. Without a captured class, the class is
     // only read for text that has a line break to fold (and reused when
     // `paste` already read it). Under `clipboard_only` nothing is typed, so
     // nothing is folded. `outcome.text` takes the sanitized, folded form so
@@ -1407,16 +1425,6 @@ pub(crate) async fn process_recording_batch(
         outcome.text = sanitized;
     }
     if !clipboard_only {
-        let at_terminal = || {
-            if paste {
-                is_terminal
-            } else {
-                is_terminal_window(
-                    context.window_tracker.get_focused_window_class().as_deref(),
-                    terminal_classes,
-                )
-            }
-        };
         if let Some(folded) = owned(fold_line_breaks_at_terminal(&outcome.text, at_terminal)) {
             if types_paragraphs(&context.config) {
                 debug!("folded paragraph breaks: the focused window is a terminal");
@@ -1426,6 +1434,9 @@ pub(crate) async fn process_recording_batch(
             outcome.text = folded;
         }
     }
+    // Picks the paste shortcut, for `paste = true` and for what typing pastes
+    // (a character the layout lacks). Not read for typing: unknown is false.
+    let is_terminal = terminal.get().copied().unwrap_or(false);
     let text_clone = outcome.text.clone();
     match tokio::task::spawn_blocking(move || {
         inject_text(
@@ -2291,7 +2302,7 @@ pub(crate) mod tests {
             state_tx: StateBus::new(),
             cancel_flag: Arc::clone(&cancel_flag),
             config: build_transcription_config(&config, "en"),
-            window_id: None,
+            window: None,
             language: "en".into(),
             notify: true,
             overlay_enabled: false,

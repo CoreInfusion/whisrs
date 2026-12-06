@@ -6,7 +6,7 @@ use anyhow::Context;
 use serde::Deserialize;
 use tracing::debug;
 
-use super::WindowTracker;
+use super::{FocusedWindow, WindowTracker};
 
 /// Window tracker for the Hyprland compositor.
 ///
@@ -38,51 +38,29 @@ struct HyprctlActiveWindow {
 
 impl WindowTracker for HyprlandTracker {
     fn get_focused_window(&self) -> anyhow::Result<String> {
-        let output = Command::new("hyprctl")
-            .args(["activewindow", "-j"])
-            .output()
-            .context("failed to run hyprctl — is Hyprland running?")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("hyprctl activewindow failed: {stderr}");
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed: HyprctlActiveWindow =
-            serde_json::from_str(&stdout).context("failed to parse hyprctl activewindow JSON")?;
-
+        let parsed = query_active_window()?;
         debug!("hyprland focused window: {}", parsed.address);
         Ok(parsed.address)
     }
 
     fn get_focused_window_class(&self) -> Option<String> {
-        let output = Command::new("hyprctl")
-            .args(["activewindow", "-j"])
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            debug!("hyprland focused window class: hyprctl activewindow failed");
-            return None;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed: HyprctlActiveWindow = match serde_json::from_str(&stdout) {
-            Ok(parsed) => parsed,
+        match query_active_window() {
+            Ok(parsed) => class_of(parsed.class),
             Err(err) => {
-                debug!("hyprland focused window class: failed to parse hyprctl JSON: {err}");
-                return None;
+                debug!("hyprland focused window class: {err:#}");
+                None
             }
-        };
-
-        if parsed.class.is_empty() {
-            debug!("hyprland focused window class: empty (no class reported)");
-            None
-        } else {
-            debug!("hyprland focused window class: {}", parsed.class);
-            Some(parsed.class)
         }
+    }
+
+    /// One `hyprctl activewindow -j` run for both.
+    fn get_focused_window_and_class(&self) -> anyhow::Result<FocusedWindow> {
+        let parsed = query_active_window()?;
+        debug!("hyprland focused window: {}", parsed.address);
+        Ok(FocusedWindow {
+            id: parsed.address,
+            class: class_of(parsed.class),
+        })
     }
 
     fn focus_window(&self, id: &str) -> anyhow::Result<()> {
@@ -102,5 +80,31 @@ impl WindowTracker for HyprlandTracker {
         }
 
         Ok(())
+    }
+}
+
+fn query_active_window() -> anyhow::Result<HyprctlActiveWindow> {
+    let output = Command::new("hyprctl")
+        .args(["activewindow", "-j"])
+        .output()
+        .context("failed to run hyprctl — is Hyprland running?")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("hyprctl activewindow failed: {stderr}");
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(&stdout).context("failed to parse hyprctl activewindow JSON")
+}
+
+/// `None` for the empty class Hyprland reports for some windows.
+fn class_of(class: String) -> Option<String> {
+    if class.is_empty() {
+        debug!("hyprland focused window class: empty (no class reported)");
+        None
+    } else {
+        debug!("hyprland focused window class: {class}");
+        Some(class)
     }
 }

@@ -54,11 +54,16 @@ pub(crate) async fn handle_toggle(
             // stop-toggle can apply it to the batch path and history too.
             let session_language = resolve_language(language, &context.config.general.language);
 
-            // Capture focused window before recording.
-            let window_id = match context.window_tracker.get_focused_window() {
-                Ok(id) => {
-                    info!("captured source window: {id}");
-                    Some(id)
+            // Capture focused window before recording, with its class where
+            // the same query reports it: whether it is a terminal then costs
+            // no lookup when the text is typed.
+            let window = match context.window_tracker.get_focused_window_and_class() {
+                Ok(window) => {
+                    info!(
+                        "captured source window: {} (class {:?})",
+                        window.id, window.class
+                    );
+                    Some(window)
                 }
                 Err(e) => {
                     warn!("failed to capture focused window: {e}");
@@ -99,7 +104,7 @@ pub(crate) async fn handle_toggle(
                 let config = build_transcription_config(&context.config, &session_language);
 
                 // Restore focus before starting the pipeline.
-                let wid_for_focus = window_id.clone();
+                let wid_for_focus = window.as_ref().map(|w| w.id.clone());
 
                 // Per-recording cancel flag: lets `handle_cancel` stop the
                 // typing loop, which keeps running detached when the outer
@@ -118,7 +123,7 @@ pub(crate) async fn handle_toggle(
                     state_tx: context.state_tx.clone(),
                     cancel_flag: Arc::clone(&cancel_flag),
                     config,
-                    window_id: window_id.clone(),
+                    window: window.clone(),
                     language: session_language.clone(),
                     notify: context.notify,
                     overlay_enabled: context.overlay_enabled,
@@ -150,7 +155,7 @@ pub(crate) async fn handle_toggle(
             }
 
             ds.audio_capture = Some(capture);
-            ds.recording_window_id = window_id;
+            ds.recording_window = window;
             ds.recording_started_at = Some(std::time::Instant::now());
             ds.session_language = Some(session_language);
 
@@ -169,7 +174,7 @@ pub(crate) async fn handle_toggle(
                 }
                 Err(e) => {
                     ds.audio_capture = None;
-                    ds.recording_window_id = None;
+                    ds.recording_window = None;
                     ds.streaming_task = None;
                     ds.streaming_cancel = None;
                     ds.session_language = None;
@@ -211,7 +216,7 @@ pub(crate) async fn handle_toggle(
                     }
 
                     let capture = ds.audio_capture.take();
-                    let window_id = ds.recording_window_id.take();
+                    let window = ds.recording_window.take();
                     let streaming_task = ds.streaming_task.take();
                     // Kept to release the slot once the pipeline task is
                     // awaited, in case it never reached its own tail.
@@ -266,7 +271,7 @@ pub(crate) async fn handle_toggle(
                         // the session language (not the config default).
                         process_recording_batch(
                             capture,
-                            window_id.as_deref(),
+                            window.as_ref(),
                             &context,
                             &session_language,
                         )
@@ -475,7 +480,7 @@ fn discard_recording_session(ds: &mut DaemonState) {
         task.abort();
     }
     discard_command_sessions(ds, "cancel");
-    ds.recording_window_id = None;
+    ds.recording_window = None;
     ds.recording_started_at = None;
     ds.session_language = None;
 }
@@ -660,7 +665,10 @@ mod tests {
             instruction: "translate to German".to_string(),
             llm_config: Default::default(),
         });
-        ds.recording_window_id = Some("0xdead".to_string());
+        ds.recording_window = Some(whisrs::window::FocusedWindow {
+            id: "0xdead".to_string(),
+            class: None,
+        });
         ds.recording_started_at = Some(std::time::Instant::now());
         ds.session_language = Some("pl".to_string());
         let streaming_flag = Arc::new(AtomicBool::new(false));
@@ -677,7 +685,7 @@ mod tests {
             ds.llm_command.is_none(),
             "llm_command context must be taken"
         );
-        assert!(ds.recording_window_id.is_none());
+        assert!(ds.recording_window.is_none());
         assert!(ds.recording_started_at.is_none());
         assert!(ds.session_language.is_none());
         assert!(ds.streaming_cancel.is_none());

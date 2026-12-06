@@ -31,6 +31,32 @@ pub trait WindowTracker: Send + Sync {
     /// new tracker inherited the gap without a compile error. A backend that
     /// cannot answer has to say so with an explicit `None`.
     fn get_focused_window_class(&self) -> Option<String>;
+
+    /// [`get_focused_window`](Self::get_focused_window), with the class when
+    /// the same query reports it, so knowing whether the window is a terminal
+    /// costs no lookup of its own later.
+    ///
+    /// Defaulted, unlike the class query above, because the default cannot
+    /// hide a terminal: its `class: None` means "not captured", and the
+    /// caller then reads [`get_focused_window_class`](Self::get_focused_window_class)
+    /// when it needs the answer, as before. A backend overrides it only when
+    /// one query gives both (one `hyprctl`, `niri msg` or sway tree read).
+    fn get_focused_window_and_class(&self) -> anyhow::Result<FocusedWindow> {
+        Ok(FocusedWindow {
+            id: self.get_focused_window()?,
+            class: None,
+        })
+    }
+}
+
+/// The window focused when a dictation started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusedWindow {
+    /// What [`WindowTracker::focus_window`] takes.
+    pub id: String,
+    /// As [`WindowTracker::get_focused_window_class`] reports it; `None` when
+    /// it was not captured or the window reports none.
+    pub class: Option<String>,
 }
 
 /// A no-op tracker that always succeeds without doing anything.
@@ -114,6 +140,16 @@ mod tests {
         let id = tracker.get_focused_window().unwrap();
         assert_eq!(id, "noop");
         tracker.focus_window("anything").unwrap();
+        // The default captures the id alone: the class is left to a later
+        // `get_focused_window_class`.
+        let window = tracker.get_focused_window_and_class().unwrap();
+        assert_eq!(
+            window,
+            FocusedWindow {
+                id: "noop".to_string(),
+                class: None,
+            }
+        );
     }
 
     #[test]
