@@ -184,7 +184,7 @@ pub(crate) fn is_terminal_window(class: Option<&str>, terminal_classes: &[String
 
 /// Whether the target is a terminal, already settled when the class was
 /// captured with the window at the start of the dictation. Unset otherwise
-/// (no window captured, or no class with it): the caller then
+/// (no window captured, or no class reported): the caller then
 /// reads the focused window's class only when it needs the answer, as
 /// [`fold_line_breaks_at_terminal`] does.
 pub(crate) fn terminal_check(

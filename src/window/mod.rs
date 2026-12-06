@@ -32,19 +32,19 @@ pub trait WindowTracker: Send + Sync {
     /// cannot answer has to say so with an explicit `None`.
     fn get_focused_window_class(&self) -> Option<String>;
 
-    /// [`get_focused_window`](Self::get_focused_window), with the class when
-    /// the same query reports it, so knowing whether the window is a terminal
-    /// costs no lookup of its own later.
+    /// [`get_focused_window`](Self::get_focused_window) and
+    /// [`get_focused_window_class`](Self::get_focused_window_class) together,
+    /// read when a dictation starts, so knowing whether its window is a
+    /// terminal costs no lookup when the text is typed.
     ///
-    /// Defaulted, unlike the class query above, because the default cannot
-    /// hide a terminal: its `class: None` means "not captured", and the
-    /// caller then reads [`get_focused_window_class`](Self::get_focused_window_class)
-    /// when it needs the answer, as before. A backend overrides it only when
-    /// one query gives both (one `hyprctl`, `niri msg` or sway tree read).
+    /// Defaulted to calling both, which keeps the class query above required:
+    /// a new backend still has to answer it, and gets the class captured
+    /// without writing anything here. A backend whose one query reports both
+    /// (Hyprland, Niri, Sway) overrides it to skip the second query.
     fn get_focused_window_and_class(&self) -> anyhow::Result<FocusedWindow> {
         Ok(FocusedWindow {
             id: self.get_focused_window()?,
-            class: None,
+            class: self.get_focused_window_class(),
         })
     }
 }
@@ -54,8 +54,7 @@ pub trait WindowTracker: Send + Sync {
 pub struct FocusedWindow {
     /// What [`WindowTracker::focus_window`] takes.
     pub id: String,
-    /// As [`WindowTracker::get_focused_window_class`] reports it; `None` when
-    /// it was not captured or the window reports none.
+    /// As [`WindowTracker::get_focused_window_class`] reports it.
     pub class: Option<String>,
 }
 
@@ -140,8 +139,7 @@ mod tests {
         let id = tracker.get_focused_window().unwrap();
         assert_eq!(id, "noop");
         tracker.focus_window("anything").unwrap();
-        // The default captures the id alone: the class is left to a later
-        // `get_focused_window_class`.
+        // The default asks the two required methods.
         let window = tracker.get_focused_window_and_class().unwrap();
         assert_eq!(
             window,

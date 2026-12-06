@@ -54,9 +54,8 @@ pub(crate) async fn handle_toggle(
             // stop-toggle can apply it to the batch path and history too.
             let session_language = resolve_language(language, &context.config.general.language);
 
-            // Capture focused window before recording, with its class where
-            // the same query reports it: whether it is a terminal then costs
-            // no lookup when the text is typed.
+            // Capture focused window before recording, with its class: whether
+            // it is a terminal then costs no lookup when the text is typed.
             let window = match context.window_tracker.get_focused_window_and_class() {
                 Ok(window) => {
                     info!(
