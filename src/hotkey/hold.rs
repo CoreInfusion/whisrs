@@ -8,7 +8,9 @@
 //! dictation is cancelled, and nothing more happens until the release. Mouse
 //! clicks do not count as other keys. Key repeats never reach the machine.
 //! A listener that ends mid-hold (the device went away) ends the hold as a
-//! release would ([`HoldMachine::end`]).
+//! release would ([`HoldMachine::end`]). One hold at a time: the machines
+//! share [`HOLD_KEY_DOWN`], and while one device holds, the trigger on
+//! another starts nothing and its release ends nothing.
 //!
 //! Caps Lock of `caps_lock_hold` ([`HoldMachine::caps_lock`]) starts only
 //! once it has been held for [`HOLD_MIN`], so a tap stays a Caps Lock tap:
@@ -21,6 +23,7 @@
 //! started.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use evdev::Key;
@@ -31,6 +34,10 @@ use crate::HoldAction;
 /// A hold released sooner than this cancels instead of transcribing: a tap
 /// is a slip, not a phrase.
 pub(crate) const HOLD_MIN: Duration = Duration::from_millis(300);
+
+/// Whether a hold's trigger is down on some device now: taken by the
+/// machine whose hold starts, freed when that hold ends.
+pub(crate) static HOLD_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// The hold in progress.
 #[derive(Debug)]
@@ -48,19 +55,22 @@ pub(crate) struct HoldMachine {
     /// Start at [`HOLD_MIN`], not at the press (Caps Lock).
     delayed: bool,
     active: Option<Active>,
+    /// [`HOLD_KEY_DOWN`], or a test's own.
+    key_down: &'static AtomicBool,
 }
 
 impl HoldMachine {
-    pub(crate) fn new(binding: HotkeyBinding) -> Self {
+    pub(crate) fn new(binding: HotkeyBinding, key_down: &'static AtomicBool) -> Self {
         Self {
             binding,
             delayed: false,
             active: None,
+            key_down,
         }
     }
 
     /// `caps_lock_hold`: bare Caps Lock, started at [`HOLD_MIN`].
-    pub(crate) fn caps_lock() -> Self {
+    pub(crate) fn caps_lock(key_down: &'static AtomicBool) -> Self {
         Self {
             binding: HotkeyBinding {
                 modifiers: Vec::new(),
@@ -68,6 +78,7 @@ impl HoldMachine {
             },
             delayed: true,
             active: None,
+            key_down,
         }
     }
 
@@ -96,6 +107,10 @@ impl HoldMachine {
             return active.started.then_some(HoldAction::Cancel);
         }
         if key != self.binding.trigger || !modifiers_held(held, &self.binding.modifiers) {
+            return None;
+        }
+        if self.key_down.swap(true, Ordering::SeqCst) {
+            // Another device holds.
             return None;
         }
         self.active = Some(Active {
@@ -135,6 +150,7 @@ impl HoldMachine {
     /// shortcut, which cancelled already, or before a delayed start.
     pub(crate) fn end(&mut self, now: Instant) -> Option<HoldAction> {
         let active = self.active.take()?;
+        self.key_down.store(false, Ordering::SeqCst);
         if active.shortcut || !active.started {
             return None;
         }
@@ -174,6 +190,11 @@ mod tests {
     const CAPS: Key = Key::KEY_CAPSLOCK;
 
     const SCROLL: Key = Key::KEY_SCROLLLOCK;
+
+    /// A slot of the test's own: tests run in parallel.
+    fn own_slot() -> &'static AtomicBool {
+        Box::leak(Box::new(AtomicBool::new(false)))
+    }
 
     /// What a hold does, by its timing, by what else is pressed, and when
     /// its device goes away.
@@ -227,6 +248,16 @@ mod tests {
                 vec![
                     Press(SCROLL, 0),
                     Press(Key::KEY_FN, 500),
+                    Release(SCROLL, 900),
+                ],
+                vec![Start, Cancel],
+            ),
+            (
+                "the first key past the button codes (KEY_OK) is a shortcut",
+                "ScrollLock",
+                vec![
+                    Press(SCROLL, 0),
+                    Press(Key::KEY_OK, 500),
                     Release(SCROLL, 900),
                 ],
                 vec![Start, Cancel],
@@ -348,8 +379,8 @@ mod tests {
             let t0 = Instant::now();
             let at = |ms: u64| t0 + Duration::from_millis(ms);
             let mut machine = match spec {
-                "caps" => HoldMachine::caps_lock(),
-                spec => HoldMachine::new(parse_hotkey(spec).unwrap()),
+                "caps" => HoldMachine::caps_lock(own_slot()),
+                spec => HoldMachine::new(parse_hotkey(spec).unwrap(), own_slot()),
             };
             let mut held = HashSet::new();
             let mut actions = Vec::new();
@@ -368,6 +399,34 @@ mod tests {
                 });
             }
             assert_eq!(actions, expected, "{what}");
+        }
+    }
+
+    /// One hold at a time: while one device holds, the trigger on another
+    /// starts nothing and its release ends nothing; the next hold starts.
+    #[test]
+    fn a_trigger_on_a_second_device_mid_hold_does_nothing() {
+        use HoldAction::{Start, Stop};
+        for (what, second_released_at) in [("a tap", 600), ("a hold", 1500)] {
+            let t0 = Instant::now();
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            let binding = parse_hotkey("ScrollLock").unwrap();
+            let key_down = own_slot();
+            let mut first = HoldMachine::new(binding.clone(), key_down);
+            let mut second = HoldMachine::new(binding, key_down);
+            let held = HashSet::from([SCROLL]);
+            let actions = [
+                first.press(SCROLL, &held, at(0)),
+                second.press(SCROLL, &held, at(500)),
+                second.release(SCROLL, at(second_released_at)),
+                first.release(SCROLL, at(2000)),
+                second.press(SCROLL, &held, at(2100)),
+            ];
+            assert_eq!(
+                actions,
+                [Some(Start), None, None, Some(Stop), Some(Start)],
+                "{what} on the second device"
+            );
         }
     }
 }
