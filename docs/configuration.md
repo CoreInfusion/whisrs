@@ -92,15 +92,8 @@ types nothing. Any other key pressed on the same keyboard while it is held makes
 and cancels it. A hold starts only when whisrs is idle, and its release ends only the
 dictation it started. A compositor that runs a command on key release can do the same with
 `whisrs hold start` on the press and `whisrs hold stop` on the release (Hyprland `bindr`, sway
-`bindsym --release`).
-
-On X11, `caps_lock_hold = true` makes Caps Lock push-to-talk too: a tap switches caps as
-always, a hold past 300 ms dictates and leaves caps as it was, even if the desktop
-re-applies its keyboard options meanwhile. It works with `caps:none` too, and when an XKB
-option maps Caps Lock to another key, holding it dictates and its own action is left
-alone. Caps is on while the key is held, so text a streaming backend types during the hold
-can come out in capitals; a batch backend types after the release. On Wayland whisrsd logs
-an error at startup and leaves Caps Lock unbound.
+`bindsym --release`). On X11, `caps_lock_hold = true` makes Caps Lock a hold key too, while a
+tap still switches caps ([details](troubleshooting.md#caps-lock-as-the-hold-key)).
 
 ## Typing
 

@@ -208,3 +208,13 @@ Typing also garbles when the focused window's active layout is not the one whisr
 ## Hotkey keys are physical positions, not layout characters
 
 The configured hotkey trigger (e.g. `Ctrl+Shift+W`) is interpreted as the physical evdev keycode at the US/QWERTY `W` position, regardless of the active layout. This is intentional: the hotkey listener reads raw evdev events before any XKB translation, which is how every evdev-based hotkey tool works (xremap, sxhkd --evdev). On non-US layouts, pick the trigger by its physical position on a QWERTY keyboard.
+
+## Caps Lock as the hold key
+
+On X11, `caps_lock_hold = true` makes Caps Lock push-to-talk too: a tap switches caps as
+always, a hold past 300 ms dictates and leaves caps as it was, even if the desktop
+re-applies its keyboard options meanwhile. It works with `caps:none` too, and when an XKB
+option maps Caps Lock to another key, holding it dictates and its own action is left
+alone. Caps is on while the key is held, so text a streaming backend types during the hold
+can come out in capitals; a batch backend types after the release. On Wayland whisrsd logs
+an error at startup and leaves Caps Lock unbound.
