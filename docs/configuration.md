@@ -81,21 +81,18 @@ whisrs listen for its own global hotkeys in `[hotkeys]`, `[[llm_commands]]` and 
   not the characters of your layout.
 - A mouse button works as the key, alone (no modifiers): `MouseMiddle`, `MouseSide` and
   `MouseExtra` (the thumb buttons of most mice), `MouseForward`, `MouseBack`. Buttons are not
-  grabbed either: their own action still happens. The thumb buttons are the better choice,
-  since outside a browser (Back, Forward) they usually do nothing, while a middle click
-  pastes the selection on X11 and in many Wayland apps.
+  grabbed either, so pick a thumb button: outside a browser (Back, Forward) it usually does
+  nothing, while a middle click pastes the selection on X11 and in many Wayland apps.
 
 ### Push-to-talk
 
-`hold` dictates while its key or mouse button is held: the press starts, the release stops and
-transcribes. A release within 300 ms cancels instead, so a slip types nothing. Any other
-key pressed on the same keyboard while it is held makes it a shortcut and cancels it. A
-hold starts only when whisrs is idle, and its release ends only the dictation it started.
-
-```toml
-[hotkeys]
-hold = "ScrollLock"
-```
+`[hotkeys] hold = "ScrollLock"` dictates while its key or mouse button is held: the press
+starts, the release stops and transcribes. A release within 300 ms cancels instead, so a slip
+types nothing. Any other key pressed on the same keyboard while it is held makes it a shortcut
+and cancels it. A hold starts only when whisrs is idle, and its release ends only the
+dictation it started. A compositor that runs a command on key release can do the same with
+`whisrs hold start` on the press and `whisrs hold stop` on the release (Hyprland `bindr`, sway
+`bindsym --release`).
 
 On X11, `caps_lock_hold = true` makes Caps Lock push-to-talk too: a tap switches caps as
 always, a hold past 300 ms dictates and leaves caps as it was, even if the desktop
@@ -104,10 +101,6 @@ option maps Caps Lock to another key, holding it dictates and its own action is 
 alone. Caps is on while the key is held, so text a streaming backend types during the hold
 can come out in capitals; a batch backend types after the release. On Wayland whisrsd logs
 an error at startup and leaves Caps Lock unbound.
-
-A compositor that runs a command on key release can do the same with `whisrs hold start`
-on the press and `whisrs hold stop` on the release (Hyprland `bindr`, sway
-`bindsym --release`).
 
 ## Typing
 
