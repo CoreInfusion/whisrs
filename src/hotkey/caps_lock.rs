@@ -74,13 +74,41 @@ enum CapsKey {
 }
 
 impl CapsKey {
-    fn from_keysym(keysym: u32) -> Self {
-        match keysym {
-            XK_CAPS_LOCK => Self::Locks,
-            XK_VOID_SYMBOL | NO_SYMBOL => Self::Inert,
-            _ => Self::Other,
+    /// Classify Caps Lock from its Group 1 level-0 keysym and XKB action.
+    /// Checking the action catches options like `caps:ctrl_modifier`, which
+    /// keep the `Caps_Lock` keysym while binding `SetMods(Control)`.
+    fn classify(keysym: u32, action: Option<xkb::Action>) -> Self {
+        match action {
+            Some(act) if act.as_noaction().type_ == xkb::SAType::LOCK_MODS => {
+                if act.as_lockmods().mask.contains(ModMask::LOCK) {
+                    Self::Locks
+                } else {
+                    Self::Other
+                }
+            }
+            Some(act) if act.as_noaction().type_ != xkb::SAType::NO_ACTION => Self::Other,
+            _ => match keysym {
+                XK_VOID_SYMBOL | NO_SYMBOL => Self::Inert,
+                XK_CAPS_LOCK => Self::Locks,
+                _ => Self::Other,
+            },
         }
     }
+}
+
+/// Whether the session environment says Wayland (matching the overlay
+/// backend's precedence: explicit `XDG_SESSION_TYPE=x11` wins).
+fn is_wayland_session() -> bool {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    is_wayland_session_env(wayland.as_deref(), session.as_deref())
+}
+
+fn is_wayland_session_env(wayland_display: Option<&str>, session_type: Option<&str>) -> bool {
+    let session_is_wayland = session_type.is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
+    let session_is_x11 = session_type.is_some_and(|v| v.eq_ignore_ascii_case("x11"));
+    let has_wayland_display = wayland_display.is_some_and(|v| !v.is_empty());
+    (has_wayland_display || session_is_wayland) && !session_is_x11
 }
 
 /// What the listener tells the Caps Lock thread, in the order of the key
@@ -176,6 +204,12 @@ impl CapsLock {
     /// Connect to `$DISPLAY`; refuse anything but a real X server with XKB.
     /// Selects the XKB state events of lock changes.
     fn connect() -> anyhow::Result<Self> {
+        if is_wayland_session() {
+            anyhow::bail!(
+                "this is a Wayland session: caps_lock_hold works on X11 only, \
+                 since the compositor owns the Caps Lock state"
+            );
+        }
         let (conn, _) = x11rb::connect(None)
             .context("no X server to connect to (caps_lock_hold works on X11 only)")?;
         if conn
@@ -250,16 +284,47 @@ impl CapsLock {
         Ok(tx)
     }
 
-    /// What Caps Lock does now.
+    /// What Caps Lock does now, from its XKB keysym and action.
     fn key(&self) -> anyhow::Result<CapsKey> {
-        let mapping = self
+        let map = self
             .conn
-            .get_keyboard_mapping(CAPS_KEYCODE, 1)?
+            .xkb_get_map(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::MapPart::default(),
+                xkb::MapPart::KEY_SYMS | xkb::MapPart::KEY_ACTIONS,
+                0,
+                0,
+                CAPS_KEYCODE,
+                1,
+                CAPS_KEYCODE,
+                1,
+                0,
+                0,
+                xkb::VMod::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )?
             .reply()
             .context("failed to read the keyboard mapping")?;
-        Ok(CapsKey::from_keysym(
-            mapping.keysyms.first().copied().unwrap_or(NO_SYMBOL),
-        ))
+        let keysym = map
+            .map
+            .syms_rtrn
+            .as_deref()
+            .and_then(|s| s.first())
+            .and_then(|m| m.syms.first())
+            .copied()
+            .unwrap_or(NO_SYMBOL);
+        let action = map
+            .map
+            .key_actions
+            .as_ref()
+            .and_then(|a| a.acts_rtrn_acts.first())
+            .copied();
+        Ok(CapsKey::classify(keysym, action))
     }
 
     fn handle(&mut self, event: CapsEvent) -> anyhow::Result<()> {
@@ -270,6 +335,9 @@ impl CapsLock {
             }
             CapsEvent::Released { tap } => self.released(tap)?,
             CapsEvent::Ignored => {
+                if self.at_press.is_some() {
+                    return Ok(());
+                }
                 self.wait_key_up()?;
                 self.read_changes()?;
                 self.forget();
@@ -476,6 +544,68 @@ mod tests {
         for (what, start, changes, at_press, tap, after) in rows {
             let before = lock_before_press(start, changes, at_press);
             assert_eq!(lock_after(before, tap), after, "{what}");
+        }
+    }
+
+    /// `CapsKey::classify` checks the XKB action as well as the keysym, so
+    /// options like `caps:ctrl_modifier` (which keep `Caps_Lock` as the keysym)
+    /// are left alone.
+    #[test]
+    fn caps_key_classification_checks_xkb_action_and_wayland_env() {
+        let lock_caps = xkb::Action::from(xkb::SASetMods {
+            type_: xkb::SAType::LOCK_MODS,
+            mask: ModMask::LOCK,
+            ..Default::default()
+        });
+        let ctrl_mod = xkb::Action::from(xkb::SASetMods {
+            type_: xkb::SAType::SET_MODS,
+            mask: ModMask::CONTROL,
+            ..Default::default()
+        });
+        let shift_lock = xkb::Action::from(xkb::SASetMods {
+            type_: xkb::SAType::LOCK_MODS,
+            mask: ModMask::SHIFT,
+            ..Default::default()
+        });
+        let no_action = xkb::Action::from(xkb::SANoAction {
+            type_: xkb::SAType::NO_ACTION,
+        });
+        for (what, keysym, action, expected) in [
+            (
+                "default Caps_Lock",
+                XK_CAPS_LOCK,
+                Some(lock_caps),
+                CapsKey::Locks,
+            ),
+            (
+                "caps:ctrl_modifier",
+                XK_CAPS_LOCK,
+                Some(ctrl_mod),
+                CapsKey::Other,
+            ),
+            (
+                "caps:shiftlock",
+                XK_CAPS_LOCK,
+                Some(shift_lock),
+                CapsKey::Other,
+            ),
+            ("caps:none", XK_VOID_SYMBOL, Some(no_action), CapsKey::Inert),
+            ("caps:swapescape", 0xff1b, None, CapsKey::Other),
+        ] {
+            assert_eq!(CapsKey::classify(keysym, action), expected, "{what}");
+        }
+        for (what, wayland, session, refused) in [
+            ("plain X11", None, Some("x11"), false),
+            ("Wayland display", Some("wayland-0"), None, true),
+            ("Wayland session type", None, Some("wayland"), true),
+            (
+                "explicit X11 overrides stale WAYLAND_DISPLAY",
+                Some("wayland-0"),
+                Some("x11"),
+                false,
+            ),
+        ] {
+            assert_eq!(is_wayland_session_env(wayland, session), refused, "{what}");
         }
     }
 }

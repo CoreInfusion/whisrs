@@ -109,7 +109,7 @@ impl HoldMachine {
         if key != self.binding.trigger || !modifiers_held(held, &self.binding.modifiers) {
             return None;
         }
-        if self.key_down.swap(true, Ordering::SeqCst) {
+        if !self.delayed && self.key_down.swap(true, Ordering::SeqCst) {
             // Another device holds.
             return None;
         }
@@ -128,9 +128,14 @@ impl HoldMachine {
         (!active.started && !active.shortcut).then(|| active.pressed_at + HOLD_MIN)
     }
 
-    /// Time passed: a delayed start starts once its threshold is reached.
+    /// Time passed: a delayed start starts once its threshold is reached,
+    /// unless another device already holds.
     pub(crate) fn tick(&mut self, now: Instant) -> Option<HoldAction> {
         if self.deadline()? > now {
+            return None;
+        }
+        if self.key_down.swap(true, Ordering::SeqCst) {
+            self.active.as_mut()?.shortcut = true;
             return None;
         }
         self.active.as_mut()?.started = true;
@@ -150,7 +155,9 @@ impl HoldMachine {
     /// shortcut, which cancelled already, or before a delayed start.
     pub(crate) fn end(&mut self, now: Instant) -> Option<HoldAction> {
         let active = self.active.take()?;
-        self.key_down.store(false, Ordering::SeqCst);
+        if active.started {
+            self.key_down.store(false, Ordering::SeqCst);
+        }
         if active.shortcut || !active.started {
             return None;
         }
@@ -301,7 +308,7 @@ mod tests {
             (
                 "caps: a tap starts nothing",
                 "caps",
-                vec![Press(CAPS, 0), Tick(100), Release(CAPS, 150), Tick(400)],
+                vec![Press(CAPS, 0), Tick(299), Release(CAPS, 299), Tick(400)],
                 vec![],
             ),
             (
@@ -311,10 +318,13 @@ mod tests {
                     Press(CAPS, 0),
                     Tick(299),
                     Tick(300),
-                    Tick(500),
+                    Release(CAPS, 300),
+                    Press(CAPS, 1000),
+                    Tick(1300),
+                    Tick(1500),
                     Release(CAPS, 2000),
                 ],
-                vec![Start, Stop],
+                vec![Start, Stop, Start, Stop],
             ),
             (
                 "caps: a shortcut before the threshold never starts",
@@ -402,5 +412,24 @@ mod tests {
                 "{what} on the second device"
             );
         }
+        // A Caps Lock press under 300 ms does not block another hold key, and
+        // its delayed start does nothing while another hold is active.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let key_down = own_slot();
+        let mut scroll = HoldMachine::new(parse_hotkey("ScrollLock").unwrap(), key_down);
+        let mut caps = HoldMachine::caps_lock(key_down);
+        let actions = [
+            caps.press(CAPS, &HashSet::from([CAPS]), at(0)),
+            scroll.press(SCROLL, &HashSet::from([SCROLL]), at(50)),
+            caps.tick(at(300)),
+            caps.release(CAPS, at(400)),
+            scroll.release(SCROLL, at(900)),
+        ];
+        assert_eq!(
+            actions,
+            [None, Some(Start), None, None, Some(Stop)],
+            "caps delayed start yields to an active hold"
+        );
     }
 }

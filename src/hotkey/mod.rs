@@ -90,11 +90,12 @@ pub async fn start_hotkey_listener(
         .chain(hold.iter().map(|b| b.trigger))
         .filter(|&k| parse::is_mouse_button(k))
         .collect();
-    let needs_keyboard = actions
-        .iter()
-        .map(|a| a.binding.trigger)
-        .chain(hold.iter().map(|b| b.trigger))
-        .any(|k| !parse::is_mouse_button(k));
+    let needs_keyboard = caps.is_some()
+        || actions
+            .iter()
+            .map(|a| a.binding.trigger)
+            .chain(hold.iter().map(|b| b.trigger))
+            .any(|k| !parse::is_mouse_button(k));
 
     // Each listener's task, and whether its device is a keyboard and/or a
     // mouse (a combo device can be both).
@@ -612,6 +613,9 @@ async fn listen_device(
             }
         };
         let event = tokio::select! {
+            // Drain queued key events before firing a delayed-start deadline
+            // so a release or shortcut just under 300 ms never starts a hold.
+            biased;
             event = stream.next_event() => event?,
             () = wake => {
                 for hold in &mut holds {
