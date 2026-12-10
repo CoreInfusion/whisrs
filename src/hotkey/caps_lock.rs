@@ -406,6 +406,10 @@ mod tests {
             locked: true,
             caps_press: true,
         };
+        const PRESS_OFF: LockChange = LockChange {
+            locked: false,
+            caps_press: true,
+        };
         const RELEASE_OFF: LockChange = LockChange {
             locked: false,
             caps_press: false,
@@ -416,7 +420,7 @@ mod tests {
         };
         // (what, start, changes, lock at the press, tap, lock after)
         type Row = (&'static str, bool, &'static [LockChange], bool, bool, bool);
-        let rows: [Row; 8] = [
+        let rows: [Row; 9] = [
             (
                 "Caps_Lock, off, hold",
                 false,
@@ -442,20 +446,28 @@ mod tests {
                 true,
                 false,
             ),
-            (
-                "press seen before the server ran it",
-                false,
-                &[PRESS_ON],
-                false,
-                false,
-                false,
-            ),
             ("VoidSymbol, off, tap", false, &[], false, true, true),
             ("VoidSymbol, on, hold", true, &[], true, false, true),
             (
-                "an earlier change by someone else",
+                "an earlier change by someone else before a Caps Lock press",
                 false,
-                &[OTHER_ON, RELEASE_OFF, PRESS_ON],
+                &[OTHER_ON, PRESS_OFF],
+                false,
+                false,
+                true,
+            ),
+            (
+                "an earlier change by someone else with no Caps Lock press change",
+                false,
+                &[OTHER_ON, RELEASE_OFF],
+                true,
+                false,
+                true,
+            ),
+            (
+                "two Caps Lock press changes: uses the last one",
+                true,
+                &[PRESS_OFF, PRESS_ON],
                 true,
                 false,
                 false,
