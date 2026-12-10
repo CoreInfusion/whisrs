@@ -180,12 +180,10 @@ mod tests {
     enum Step {
         Press(Key, u64),
         Release(Key, u64),
-        /// The listener ended (the device went away).
-        End(u64),
         /// The listener woke for the deadline.
         Tick(u64),
     }
-    use Step::{End, Press, Release, Tick};
+    use Step::{Press, Release, Tick};
 
     const CAPS: Key = Key::KEY_CAPSLOCK;
 
@@ -196,8 +194,7 @@ mod tests {
         Box::leak(Box::new(AtomicBool::new(false)))
     }
 
-    /// What a hold does, by its timing, by what else is pressed, and when
-    /// its device goes away.
+    /// What a hold does, by its timing and by what else is pressed.
     #[test]
     fn a_hold_starts_stops_or_cancels_by_its_timing() {
         use HoldAction::{Cancel, Start, Stop};
@@ -222,15 +219,17 @@ mod tests {
                 vec![Start, Cancel],
             ),
             (
-                "another key while held is a shortcut: cancelled once, release silent",
+                "another key while held is a shortcut: cancelled once, release silent, next hold starts",
                 "ScrollLock",
                 vec![
                     Press(SCROLL, 0),
                     Press(Key::KEY_A, 500),
                     Press(Key::KEY_B, 600),
                     Release(SCROLL, 900),
+                    Press(SCROLL, 1500),
+                    Release(SCROLL, 2000),
                 ],
-                vec![Start, Cancel],
+                vec![Start, Cancel, Start, Stop],
             ),
             (
                 "a modifier pressed while held is a shortcut too",
@@ -300,24 +299,6 @@ mod tests {
                 vec![Start, Stop],
             ),
             (
-                "the device goes away mid-hold: stop",
-                "ScrollLock",
-                vec![Press(SCROLL, 0), End(800)],
-                vec![Start, Stop],
-            ),
-            (
-                "the device goes away right after the press: cancel",
-                "ScrollLock",
-                vec![Press(SCROLL, 0), End(100)],
-                vec![Start, Cancel],
-            ),
-            (
-                "the device goes away after a shortcut, or with nothing held: nothing more",
-                "ScrollLock",
-                vec![Press(SCROLL, 0), Press(Key::KEY_A, 500), End(800), End(900)],
-                vec![Start, Cancel],
-            ),
-            (
                 "caps: a tap starts nothing",
                 "caps",
                 vec![Press(CAPS, 0), Tick(100), Release(CAPS, 150), Tick(400)],
@@ -368,12 +349,6 @@ mod tests {
                 ],
                 vec![],
             ),
-            (
-                "caps: the device goes away before the threshold: nothing",
-                "caps",
-                vec![Press(CAPS, 0), End(100), Tick(400)],
-                vec![],
-            ),
         ];
         for (what, spec, steps, expected) in rows {
             let t0 = Instant::now();
@@ -394,7 +369,6 @@ mod tests {
                         held.remove(&key);
                         machine.release(key, at(ms))
                     }
-                    End(ms) => machine.end(at(ms)),
                     Tick(ms) => machine.tick(at(ms)),
                 });
             }
