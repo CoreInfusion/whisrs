@@ -1,9 +1,12 @@
 //! Global hotkey listener via evdev input devices.
 //!
-//! Passively monitors keyboard input devices for configured key combos
-//! and sends commands to the daemon when they match. Each device's listener
-//! also runs push-to-talk ([`hold`]) for `[hotkeys] hold`.
+//! Passively monitors keyboard input devices, and mice with a bound mouse
+//! button, for configured key combos and sends commands to the daemon when
+//! they match. Each device is matched on its own. Each device's listener
+//! also runs push-to-talk ([`hold`]) for `[hotkeys] hold` and, with
+//! [`caps_lock`], `caps_lock_hold`.
 
+mod caps_lock;
 mod hold;
 mod parse;
 
@@ -13,14 +16,15 @@ use std::time::{Duration, Instant};
 
 use evdev::{AttributeSetRef, Device, EventType, InputEventKind, Key};
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::agent::{Agent, AgentAction};
 use crate::llm::LlmCommandConfig;
 #[cfg(feature = "recording")]
 use crate::recording::{RecordingAction, RecordingOptions};
 use crate::{Command, HoldAction, HotkeyConfig};
-use hold::HoldMachine;
+use caps_lock::CapsEvent;
+use hold::{HoldMachine, HOLD_MIN};
 pub use parse::{hotkey_parts, parse_hotkey, HotkeyBinding, KEY_NAMES, MODIFIER_NAMES};
 
 /// How often to discover newly connected or disconnected keyboards.
@@ -55,30 +59,68 @@ pub async fn start_hotkey_listener(
 ) {
     let actions = build_actions(config, llm_commands, agents);
     let hold = build_hold(config);
+    let caps = if config.caps_lock_hold {
+        // Connecting to the X server blocks.
+        match tokio::task::spawn_blocking(caps_lock::start).await {
+            Ok(Ok(fixer)) => {
+                info!("hotkey: caps_lock_hold (tap = Caps Lock, hold = push-to-talk)");
+                Some(fixer)
+            }
+            Ok(Err(e)) => {
+                error!("caps_lock_hold refused, Caps Lock is not bound: {e:#}");
+                None
+            }
+            Err(e) => {
+                error!("caps_lock_hold refused, Caps Lock is not bound: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
-    if actions.is_empty() && hold.is_none() {
+    if actions.is_empty() && hold.is_none() && caps.is_none() {
         debug!("no hotkeys configured");
         return;
     }
+    // The mouse buttons bound: mice with one of them are listened to too.
+    let mouse_buttons: HashSet<Key> = actions
+        .iter()
+        .map(|a| a.binding.trigger)
+        .chain(hold.iter().map(|b| b.trigger))
+        .filter(|&k| parse::is_mouse_button(k))
+        .collect();
+    let needs_keyboard = caps.is_some()
+        || actions
+            .iter()
+            .map(|a| a.binding.trigger)
+            .chain(hold.iter().map(|b| b.trigger))
+            .any(|k| !parse::is_mouse_button(k));
 
-    let mut listeners: HashMap<NodeId, tokio::task::JoinHandle<()>> = HashMap::new();
-    // Not keyboards, or our own devices: remembered so they are not reopened.
+    // Each listener's task, and whether its device is a keyboard and/or a
+    // mouse (a combo device can be both).
+    let mut listeners: HashMap<NodeId, (tokio::task::JoinHandle<()>, bool, bool)> = HashMap::new();
+    // Not keyboards or mice to use, or our own devices: remembered so they
+    // are not reopened.
     let mut non_keyboards = HashSet::new();
-    // Scans in a row with no listener, and whether an open in them was denied.
+    // Scans in a row with no keyboard listener, and whether an open in them
+    // was denied; scans in a row with no mouse for the bound buttons.
     let mut idle_scans = 0;
     let mut denied = false;
+    let mut mouseless_scans = 0;
     // Each warning below fires once.
     let mut warned = false;
+    let mut mouse_warned = false;
     let mut listing_warned = false;
     loop {
         match input_nodes() {
             Ok(nodes) => {
                 // A listener that ended is dropped, so its node is reopened.
-                listeners.retain(|_, task| !task.is_finished());
+                listeners.retain(|_, (task, _, _)| !task.is_finished());
                 let (added, removed) =
                     diff_nodes(listeners.keys().chain(non_keyboards.iter()), &nodes);
                 for node in removed {
-                    if let Some(task) = listeners.remove(&node) {
+                    if let Some((task, _, _)) = listeners.remove(&node) {
                         task.abort();
                     }
                     non_keyboards.remove(&node);
@@ -92,14 +134,21 @@ pub async fn start_hotkey_listener(
                             continue;
                         }
                     };
-                    if !is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES) {
+                    let name = device.name().unwrap_or("unknown").to_string();
+                    let keyboard = is_keyboard(&device, &node.0, &OWN_DEVICE_NAMES);
+                    let mouse = !mouse_buttons.is_empty()
+                        && device
+                            .supported_keys()
+                            .is_some_and(|keys| is_mouse(&name, keys, &mouse_buttons));
+                    if !keyboard && !mouse {
                         non_keyboards.insert(node);
                         continue;
                     }
-                    let name = device.name().unwrap_or("unknown").to_string();
-                    info!("hotkey listener monitoring keyboard: {name}");
+                    let kind = if keyboard { "keyboard" } else { "mouse" };
+                    info!("hotkey listener monitoring {kind}: {name}");
                     let bindings: Vec<_> = actions
                         .iter()
+                        .filter(|a| accepts_trigger(keyboard, mouse, a.binding.trigger))
                         .map(|a| {
                             (
                                 a.binding.modifiers.clone(),
@@ -110,22 +159,58 @@ pub async fn start_hotkey_listener(
                         .collect();
                     let hold = hold
                         .clone()
+                        .filter(|b| accepts_trigger(keyboard, mouse, b.trigger))
                         .map(|binding| HoldMachine::new(binding, &hold::HOLD_KEY_DOWN));
+                    let caps = caps.clone().filter(|_| keyboard);
                     let tx = cmd_tx.clone();
                     listeners.insert(
                         node,
-                        tokio::spawn(async move {
-                            if let Err(e) = listen_device(device, &bindings, hold, tx).await {
-                                debug!("hotkey listener for '{name}' stopped: {e}");
-                            }
-                        }),
+                        (
+                            tokio::spawn(async move {
+                                if let Err(e) =
+                                    listen_device(device, &bindings, hold, caps, tx).await
+                                {
+                                    debug!("hotkey listener for '{name}' stopped: {e}");
+                                }
+                            }),
+                            keyboard,
+                            mouse,
+                        ),
                     );
                 }
-                if listeners.is_empty() {
-                    idle_scans += 1;
-                } else {
+                let has_keyboard = listeners.values().any(|(_, keyboard, _)| *keyboard);
+                let has_mouse = listeners.values().any(|(_, _, mouse)| *mouse);
+                if !needs_keyboard || has_keyboard {
                     idle_scans = 0;
+                } else {
+                    idle_scans += 1;
+                }
+                if mouse_buttons.is_empty() || has_mouse {
+                    mouseless_scans = 0;
+                } else {
+                    mouseless_scans += 1;
+                }
+                if idle_scans == 0 && mouseless_scans == 0 {
                     denied = false;
+                }
+                if mouseless_scans >= HOTKEY_WARN_SCANS && !mouse_warned {
+                    mouse_warned = true;
+                    if denied {
+                        if !warned {
+                            warned = true;
+                            warn!(
+                                "Cannot open /dev/input devices: permission denied, so hotkeys \
+                                 cannot fire.\n\
+                                 Fix: sudo usermod -aG input $USER\n\
+                                      # Then log out and log back in"
+                            );
+                        }
+                    } else {
+                        warn!(
+                            "No mouse with the bound buttons found in /dev/input yet. \
+                             Mouse-button hotkeys start when one is connected."
+                        );
+                    }
                 }
                 if idle_scans >= HOTKEY_WARN_SCANS && !warned {
                     warned = true;
@@ -359,6 +444,27 @@ fn is_keyboard(device: &Device, path: &Path, skip_names: &[&str]) -> bool {
     true
 }
 
+/// Whether a device with the given `keyboard` and `mouse` roles should run
+/// a binding for `trigger`. Keeps touchpad-combo keyboards from firing mouse
+/// bindings and mouse-only devices from firing keyboard bindings.
+fn accepts_trigger(keyboard: bool, mouse: bool, trigger: Key) -> bool {
+    if parse::is_mouse_button(trigger) {
+        mouse
+    } else {
+        keyboard
+    }
+}
+
+/// Whether a device named `name` with `keys` is a mouse with one of the
+/// bound `buttons`: it has a left button, is no touchpad (those report
+/// finger tools) and is not one of whisrs's own devices.
+fn is_mouse(name: &str, keys: &AttributeSetRef<Key>, buttons: &HashSet<Key>) -> bool {
+    keys.contains(Key::BTN_LEFT)
+        && !keys.contains(Key::BTN_TOOL_FINGER)
+        && buttons.iter().any(|&b| keys.contains(b))
+        && !OWN_DEVICE_NAMES.contains(&name)
+}
+
 /// Identity of a `/dev/input` node: its path plus its inode. The inode
 /// changes when a node is recreated, so a replugged device that reuses an
 /// `eventN` number is reclassified rather than served from the cache.
@@ -477,20 +583,47 @@ async fn listen_device(
     device: Device,
     actions: &[(Vec<Key>, Key, Command)],
     hold: Option<HoldMachine>,
+    caps: Option<std::sync::mpsc::Sender<CapsEvent>>,
     cmd_tx: mpsc::Sender<Command>,
 ) -> anyhow::Result<()> {
     // Track which keys are currently held.
     let mut held_keys: HashSet<Key> = HashSet::new();
-    let mut hold = hold.map(|machine| EndHoldOnDrop {
-        machine,
-        tx: cmd_tx.clone(),
-    });
+    let mut holds: Vec<DeviceHold> = hold
+        .map(|machine| DeviceHold::new(machine, cmd_tx.clone(), None))
+        .into_iter()
+        .chain(caps.map(|fixer| {
+            DeviceHold::new(
+                HoldMachine::caps_lock(&hold::HOLD_KEY_DOWN),
+                cmd_tx.clone(),
+                Some(fixer),
+            )
+        }))
+        .collect();
 
     // Wrap device in async fd.
     let mut stream = device.into_event_stream()?;
 
     loop {
-        let event = stream.next_event().await?;
+        // A delayed start (Caps Lock) wakes the listener at its threshold.
+        let deadline = holds.iter().filter_map(|h| h.machine.deadline()).min();
+        let wake = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let event = tokio::select! {
+            // Drain queued key events before firing a delayed-start deadline
+            // so a release or shortcut just under 300 ms never starts a hold.
+            biased;
+            event = stream.next_event() => event?,
+            () = wake => {
+                for hold in &mut holds {
+                    send_hold(&cmd_tx, hold.machine.tick(Instant::now())).await;
+                }
+                continue;
+            }
+        };
 
         if event.event_type() != EventType::KEY {
             continue;
@@ -513,16 +646,16 @@ async fn listen_device(
                         let _ = cmd_tx.send(command.clone()).await;
                     }
                 }
-                if let Some(hold) = &mut hold {
-                    let action = hold.machine.press(key, &held_keys, Instant::now());
+                for hold in &mut holds {
+                    let action = hold.press(key, &held_keys, Instant::now());
                     send_hold(&cmd_tx, action).await;
                 }
             }
             0 => {
                 // Key release.
                 held_keys.remove(&key);
-                if let Some(hold) = &mut hold {
-                    send_hold(&cmd_tx, hold.machine.release(key, Instant::now())).await;
+                for hold in &mut holds {
+                    send_hold(&cmd_tx, hold.release(key, Instant::now())).await;
                 }
             }
             _ => {} // Repeat (2) — ignore.
@@ -537,18 +670,97 @@ async fn send_hold(cmd_tx: &mpsc::Sender<Command>, action: Option<HoldAction>) {
     }
 }
 
-/// A device's push-to-talk machine. Dropped with its listener, whether the
-/// device went away (a read error) or the rescan aborted the task, it ends
-/// a hold in progress, so the dictation does not wait for a release that
-/// never comes.
-struct EndHoldOnDrop {
+/// A device's push-to-talk machine and, for `caps_lock_hold`'s, the Caps
+/// Lock thread it tells of each press and release of Caps Lock. Dropped with
+/// its listener, whether the device went away (a read error) or the rescan
+/// aborted the task, it ends a hold in progress, so the dictation does not
+/// wait for a release that never comes.
+struct DeviceHold {
     machine: HoldMachine,
     tx: mpsc::Sender<Command>,
+    /// The machine is Caps Lock's.
+    caps_lock: bool,
+    /// The Caps Lock thread; `None` once it stopped, which unbinds Caps Lock.
+    fixer: Option<std::sync::mpsc::Sender<CapsEvent>>,
 }
 
-impl Drop for EndHoldOnDrop {
+impl DeviceHold {
+    fn new(
+        machine: HoldMachine,
+        tx: mpsc::Sender<Command>,
+        fixer: Option<std::sync::mpsc::Sender<CapsEvent>>,
+    ) -> Self {
+        Self {
+            machine,
+            tx,
+            caps_lock: fixer.is_some(),
+            fixer,
+        }
+    }
+
+    fn press(&mut self, key: Key, held: &HashSet<Key>, now: Instant) -> Option<HoldAction> {
+        if self.unbound() {
+            return None;
+        }
+        let idle = self.machine.held_for(now).is_none();
+        let action = self.machine.press(key, held, now);
+        if idle && self.machine.held_for(now).is_some() {
+            self.tell(CapsEvent::Pressed, now);
+        }
+        action
+    }
+
+    fn release(&mut self, key: Key, now: Instant) -> Option<HoldAction> {
+        if self.unbound() || key != self.machine.trigger() {
+            return None;
+        }
+        let held_for = self.machine.held_for(now);
+        let action = self.machine.release(key, now);
+        self.tell(caps_released(held_for), now);
+        action
+    }
+
+    /// The listener ended: end the hold as a release would.
+    fn end(&mut self, now: Instant) -> Option<HoldAction> {
+        let held_for = self.machine.held_for(now)?;
+        let action = self.machine.end(now);
+        self.tell(caps_released(Some(held_for)), now);
+        action
+    }
+
+    /// Caps Lock's thread stopped: Caps Lock is a plain key now.
+    fn unbound(&self) -> bool {
+        self.caps_lock && self.fixer.is_none()
+    }
+
+    /// Tell the Caps Lock thread, if this is Caps Lock's machine.
+    fn tell(&mut self, event: CapsEvent, now: Instant) {
+        let Some(fixer) = &self.fixer else {
+            return;
+        };
+        if fixer.send(event).is_err() {
+            // It logged why it stopped. A hold not started yet is dropped.
+            self.fixer = None;
+            let _ = self.machine.end(now);
+        }
+    }
+}
+
+/// What the Caps Lock thread hears of a Caps Lock release: a tap or a hold
+/// of `caps_lock_hold`'s, by how long it was held, or one it did not start
+/// (Shift+Caps Lock).
+fn caps_released(held_for: Option<Duration>) -> CapsEvent {
+    match held_for {
+        Some(held) => CapsEvent::Released {
+            tap: held < HOLD_MIN,
+        },
+        None => CapsEvent::Ignored,
+    }
+}
+
+impl Drop for DeviceHold {
     fn drop(&mut self) {
-        let Some(action) = self.machine.end(Instant::now()) else {
+        let Some(action) = self.end(Instant::now()) else {
             return;
         };
         debug!("hold: {action:?} (its device went away)");
@@ -659,11 +871,13 @@ mod tests {
             recording: Some("Super+Shift+M".to_string()),
             next_profile: Some("Super+Shift+P".to_string()),
             hold: Some("Super+Shift+H".to_string()),
+            caps_lock_hold: true,
         }
     }
 
     /// Every field of [`HotkeyConfig`] must be wired to a command in
-    /// [`build_actions`], or be `hold` ([`build_hold`]). Derived from serde rather than a hand-written count,
+    /// [`build_actions`], or be `hold` ([`build_hold`]) or `caps_lock_hold`
+    /// (a switch, which needs an X server to bind). Derived from serde rather than a hand-written count,
     /// so a new field added to the struct fails here instead of shipping as
     /// a binding that parses, validates, and silently never fires.
     #[test]
@@ -675,8 +889,9 @@ mod tests {
             .expect("as a table")
             .len();
 
-        let actions =
-            build_actions(&config, &[], &[]).len() + usize::from(build_hold(&config).is_some());
+        let actions = build_actions(&config, &[], &[]).len()
+            + usize::from(build_hold(&config).is_some())
+            + usize::from(config.caps_lock_hold);
         // `[hotkeys] recording` alone binds nothing in a build without the
         // recording feature, which warns that it is ignored.
         let ignored = usize::from(!cfg!(feature = "recording"));
@@ -854,6 +1069,159 @@ mod tests {
         set
     }
 
+    /// The Caps Lock thread hears of each press and release of Caps Lock,
+    /// a tap or a hold by its length; once it stopped, Caps Lock is a plain
+    /// key.
+    #[test]
+    fn caps_lock_hold_tells_the_caps_lock_thread() {
+        use CapsEvent::{Ignored, Pressed, Released};
+        use HoldAction::{Start, Stop};
+        enum Step {
+            Press(Key, u64),
+            Release(Key, u64),
+            Tick(u64),
+            End(u64),
+        }
+        use Step::{End, Press, Release, Tick};
+        const CAPS: Key = Key::KEY_CAPSLOCK;
+        // (what, the thread is running, steps, hold actions, what it heard)
+        type Row = (
+            &'static str,
+            bool,
+            Vec<Step>,
+            Vec<HoldAction>,
+            Vec<CapsEvent>,
+        );
+        let rows: Vec<Row> = vec![
+            (
+                "a tap",
+                true,
+                vec![Press(CAPS, 0), Release(CAPS, 100)],
+                vec![],
+                vec![Pressed, Released { tap: true }],
+            ),
+            (
+                "a hold",
+                true,
+                vec![Press(CAPS, 0), Tick(300), Release(CAPS, 900)],
+                vec![Start, Stop],
+                vec![Pressed, Released { tap: false }],
+            ),
+            (
+                "Shift+Caps Lock is no trigger",
+                true,
+                vec![
+                    Press(Key::KEY_LEFTSHIFT, 0),
+                    Press(CAPS, 10),
+                    Release(CAPS, 900),
+                ],
+                vec![],
+                vec![Ignored],
+            ),
+            (
+                "the device goes away mid-hold",
+                true,
+                vec![Press(CAPS, 0), Tick(300), End(900)],
+                vec![Start, Stop],
+                vec![Pressed, Released { tap: false }],
+            ),
+            (
+                "the thread stopped",
+                false,
+                vec![Press(CAPS, 0), Tick(300), Release(CAPS, 900)],
+                vec![],
+                vec![],
+            ),
+        ];
+        for (what, running, steps, actions, heard) in rows {
+            let key_down = Box::leak(Box::new(std::sync::atomic::AtomicBool::new(false)));
+            let (fixer, events) = std::sync::mpsc::channel();
+            let events = running.then_some(events);
+            let mut hold = DeviceHold::new(
+                HoldMachine::caps_lock(key_down),
+                mpsc::channel(1).0,
+                Some(fixer),
+            );
+            let t0 = Instant::now();
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            let mut held = HashSet::new();
+            let mut got = Vec::new();
+            for step in steps {
+                got.extend(match step {
+                    Press(key, ms) => {
+                        held.insert(key);
+                        hold.press(key, &held, at(ms))
+                    }
+                    Release(key, ms) => {
+                        held.remove(&key);
+                        hold.release(key, at(ms))
+                    }
+                    Tick(ms) => hold.machine.tick(at(ms)),
+                    End(ms) => hold.end(at(ms)),
+                });
+            }
+            drop(hold);
+            assert_eq!(got, actions, "{what}");
+            let heard_now: Vec<CapsEvent> = events
+                .map(|events| events.try_iter().collect())
+                .unwrap_or_default();
+            assert_eq!(heard_now, heard, "{what}");
+        }
+    }
+
+    /// A mouse is listened to when it has a left button and a bound button,
+    /// and is no touchpad and not whisrs's own.
+    #[test]
+    fn a_mouse_is_listened_to_for_its_bound_buttons() {
+        const BTN_EXTRA: Key = Key::BTN_EXTRA;
+        const BTN_LEFT: Key = Key::BTN_LEFT;
+        const BTN_SIDE: Key = Key::BTN_SIDE;
+        const BTN_TOOL_FINGER: Key = Key::BTN_TOOL_FINGER;
+        let bound = HashSet::from([BTN_SIDE]);
+        for (what, name, keys, listened) in [
+            (
+                "a mouse with the button",
+                "mouse",
+                &[BTN_LEFT, BTN_SIDE][..],
+                true,
+            ),
+            ("no left button", "remote", &[BTN_SIDE], false),
+            (
+                "another button only",
+                "mouse",
+                &[BTN_LEFT, BTN_EXTRA],
+                false,
+            ),
+            (
+                "a touchpad",
+                "touchpad",
+                &[BTN_LEFT, BTN_SIDE, BTN_TOOL_FINGER],
+                false,
+            ),
+            (
+                "whisrs's own",
+                OWN_DEVICE_NAMES[0],
+                &[BTN_LEFT, BTN_SIDE],
+                false,
+            ),
+        ] {
+            assert_eq!(is_mouse(name, &key_set(keys), &bound), listened, "{what}");
+        }
+        for (what, keyboard, mouse, trigger, accepted) in [
+            ("keyboard takes key", true, false, Key::KEY_F13, true),
+            ("keyboard skips mouse button", true, false, BTN_SIDE, false),
+            ("mouse takes mouse button", false, true, BTN_SIDE, true),
+            ("mouse skips key", false, true, Key::KEY_F13, false),
+            ("combo takes both", true, true, BTN_SIDE, true),
+        ] {
+            assert_eq!(
+                accepts_trigger(keyboard, mouse, trigger),
+                accepted,
+                "{what}"
+            );
+        }
+    }
+
     /// Every modifier counts, on either side of the keyboard.
     #[test]
     fn any_modifier_down_sees_left_and_right_modifiers() {
@@ -956,7 +1324,7 @@ mod tests {
                 );
             }
             let (tx, mut rx) = mpsc::channel(1);
-            let hold = EndHoldOnDrop { machine, tx };
+            let hold = DeviceHold::new(machine, tx, None);
             let listener = tokio::spawn(async move {
                 let _hold = hold;
                 std::future::pending::<()>().await;

@@ -8,13 +8,13 @@
    │   Replacements            recording           Alt+Shift+M                        │
    │   Typing                  next_profile        not set                            │
    │   Hotkeys                 hold                not set                            │
-   │   Overlay                 Agents ──────────────────────────────────────────────  │
-   │   Read aloud (TTS)      ▌ jarvis              Super+J                            │
-   │   Agents  1               jarvis new session  not set                            │
-   │   LLM                                                                            │
-   │   LLM commands            The hotkey of agent jarvis: records a voice turn for   │
-   │   Recording               this agent. Its other settings are under Agents.       │
-   │   Hooks                                                                          │
+   │   Overlay                 caps lock hold      off                                │
+   │   Read aloud (TTS)        Agents ──────────────────────────────────────────────  │
+   │   Agents  1             ▌ jarvis              Super+J                            │
+   │   LLM                     jarvis new session  not set                            │
+   │   LLM commands                                                                   │
+   │   Recording               The hotkey of agent jarvis: records a voice turn for   │
+   │   Hooks                   this agent. Its other settings are under Agents.       │
    │                                                                                  │
    │                                                                                  │
    │                                                                                  │

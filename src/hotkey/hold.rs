@@ -1,6 +1,7 @@
-//! Push-to-talk: the hold state machine behind `[hotkeys] hold`.
+//! Push-to-talk: the hold state machine behind `[hotkeys] hold` and
+//! `caps_lock_hold`.
 //!
-//! Each device's listener runs one machine. The trigger pressed with exactly
+//! Each device's listener runs one machine per trigger. The trigger pressed with exactly
 //! its modifiers held starts dictation; its release stops and transcribes,
 //! or cancels when it came sooner than [`HOLD_MIN`]. Any other key pressed on
 //! that device while the trigger is down makes the hold a shortcut: the
@@ -10,6 +11,11 @@
 //! release would ([`HoldMachine::end`]). One hold at a time: the machines
 //! share [`HOLD_KEY_DOWN`], and while one device holds, the trigger on
 //! another starts nothing and its release ends nothing.
+//!
+//! Caps Lock of `caps_lock_hold` ([`HoldMachine::caps_lock`]) starts only
+//! once it has been held for [`HOLD_MIN`], so a tap stays a Caps Lock tap:
+//! the listener sleeps until [`HoldMachine::deadline`] and calls
+//! [`HoldMachine::tick`].
 //!
 //! The machine only decides; the listener feeds it presses and releases with
 //! their instants and sends the [`HoldAction`]s it returns as `hold`
@@ -37,6 +43,8 @@ pub(crate) static HOLD_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 #[derive(Debug)]
 struct Active {
     pressed_at: Instant,
+    /// `Start` was sent.
+    started: bool,
     /// Another key was pressed meanwhile: a shortcut, not a hold.
     shortcut: bool,
 }
@@ -44,6 +52,8 @@ struct Active {
 #[derive(Debug)]
 pub(crate) struct HoldMachine {
     binding: HotkeyBinding,
+    /// Start at [`HOLD_MIN`], not at the press (Caps Lock).
+    delayed: bool,
     active: Option<Active>,
     /// [`HOLD_KEY_DOWN`], or a test's own.
     key_down: &'static AtomicBool,
@@ -53,9 +63,33 @@ impl HoldMachine {
     pub(crate) fn new(binding: HotkeyBinding, key_down: &'static AtomicBool) -> Self {
         Self {
             binding,
+            delayed: false,
             active: None,
             key_down,
         }
+    }
+
+    /// `caps_lock_hold`: bare Caps Lock, started at [`HOLD_MIN`].
+    pub(crate) fn caps_lock(key_down: &'static AtomicBool) -> Self {
+        Self {
+            binding: HotkeyBinding {
+                modifiers: Vec::new(),
+                trigger: Key::KEY_CAPSLOCK,
+            },
+            delayed: true,
+            active: None,
+            key_down,
+        }
+    }
+
+    pub(crate) fn trigger(&self) -> Key {
+        self.binding.trigger
+    }
+
+    /// How long the hold in progress has been held, if one is.
+    pub(crate) fn held_for(&self, now: Instant) -> Option<Duration> {
+        let active = self.active.as_ref()?;
+        Some(now.saturating_duration_since(active.pressed_at))
     }
 
     /// `key` went down; `held` is every key down now, `key` included.
@@ -70,19 +104,41 @@ impl HoldMachine {
                 return None;
             }
             active.shortcut = true;
-            return Some(HoldAction::Cancel);
+            return active.started.then_some(HoldAction::Cancel);
         }
         if key != self.binding.trigger || !modifiers_held(held, &self.binding.modifiers) {
             return None;
         }
-        if self.key_down.swap(true, Ordering::SeqCst) {
+        if !self.delayed && self.key_down.swap(true, Ordering::SeqCst) {
             // Another device holds.
             return None;
         }
         self.active = Some(Active {
             pressed_at: now,
+            started: !self.delayed,
             shortcut: false,
         });
+        (!self.delayed).then_some(HoldAction::Start)
+    }
+
+    /// When [`tick`](Self::tick) has something to do: the threshold of a
+    /// delayed start that is still to come.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        let active = self.active.as_ref()?;
+        (!active.started && !active.shortcut).then(|| active.pressed_at + HOLD_MIN)
+    }
+
+    /// Time passed: a delayed start starts once its threshold is reached,
+    /// unless another device already holds.
+    pub(crate) fn tick(&mut self, now: Instant) -> Option<HoldAction> {
+        if self.deadline()? > now {
+            return None;
+        }
+        if self.key_down.swap(true, Ordering::SeqCst) {
+            self.active.as_mut()?.shortcut = true;
+            return None;
+        }
+        self.active.as_mut()?.started = true;
         Some(HoldAction::Start)
     }
 
@@ -96,11 +152,13 @@ impl HoldMachine {
 
     /// The hold ends now, by its release or because the listener ended:
     /// stop, or cancel when it was shorter than [`HOLD_MIN`]; nothing after a
-    /// shortcut, which cancelled already.
+    /// shortcut, which cancelled already, or before a delayed start.
     pub(crate) fn end(&mut self, now: Instant) -> Option<HoldAction> {
         let active = self.active.take()?;
-        self.key_down.store(false, Ordering::SeqCst);
-        if active.shortcut {
+        if active.started {
+            self.key_down.store(false, Ordering::SeqCst);
+        }
+        if active.shortcut || !active.started {
             return None;
         }
         Some(
@@ -129,8 +187,12 @@ mod tests {
     enum Step {
         Press(Key, u64),
         Release(Key, u64),
+        /// The listener woke for the deadline.
+        Tick(u64),
     }
-    use Step::{Press, Release};
+    use Step::{Press, Release, Tick};
+
+    const CAPS: Key = Key::KEY_CAPSLOCK;
 
     const SCROLL: Key = Key::KEY_SCROLLLOCK;
 
@@ -143,6 +205,7 @@ mod tests {
     #[test]
     fn a_hold_starts_stops_or_cancels_by_its_timing() {
         use HoldAction::{Cancel, Start, Stop};
+        // A spec, or "caps" for `caps_lock_hold`.
         let rows: Vec<(&str, &str, Vec<Step>, Vec<HoldAction>)> = vec![
             (
                 "held past the threshold: start, then stop",
@@ -242,11 +305,68 @@ mod tests {
                 ],
                 vec![Start, Stop],
             ),
+            (
+                "caps: a tap starts nothing",
+                "caps",
+                vec![Press(CAPS, 0), Tick(299), Release(CAPS, 299), Tick(400)],
+                vec![],
+            ),
+            (
+                "caps: held, it starts at the threshold and stops on release",
+                "caps",
+                vec![
+                    Press(CAPS, 0),
+                    Tick(299),
+                    Tick(300),
+                    Release(CAPS, 300),
+                    Press(CAPS, 1000),
+                    Tick(1300),
+                    Tick(1500),
+                    Release(CAPS, 2000),
+                ],
+                vec![Start, Stop, Start, Stop],
+            ),
+            (
+                "caps: a shortcut before the threshold never starts",
+                "caps",
+                vec![
+                    Press(CAPS, 0),
+                    Press(Key::KEY_A, 100),
+                    Tick(300),
+                    Release(CAPS, 700),
+                ],
+                vec![],
+            ),
+            (
+                "caps: a shortcut after the start cancels",
+                "caps",
+                vec![
+                    Press(CAPS, 0),
+                    Tick(300),
+                    Press(Key::KEY_A, 500),
+                    Release(CAPS, 700),
+                ],
+                vec![Start, Cancel],
+            ),
+            (
+                "caps with a modifier held is plain Caps Lock",
+                "caps",
+                vec![
+                    Press(Key::KEY_LEFTSHIFT, 0),
+                    Press(CAPS, 10),
+                    Tick(400),
+                    Release(CAPS, 900),
+                ],
+                vec![],
+            ),
         ];
         for (what, spec, steps, expected) in rows {
             let t0 = Instant::now();
             let at = |ms: u64| t0 + Duration::from_millis(ms);
-            let mut machine = HoldMachine::new(parse_hotkey(spec).unwrap(), own_slot());
+            let mut machine = match spec {
+                "caps" => HoldMachine::caps_lock(own_slot()),
+                spec => HoldMachine::new(parse_hotkey(spec).unwrap(), own_slot()),
+            };
             let mut held = HashSet::new();
             let mut actions = Vec::new();
             for step in steps {
@@ -259,6 +379,7 @@ mod tests {
                         held.remove(&key);
                         machine.release(key, at(ms))
                     }
+                    Tick(ms) => machine.tick(at(ms)),
                 });
             }
             assert_eq!(actions, expected, "{what}");
@@ -291,5 +412,24 @@ mod tests {
                 "{what} on the second device"
             );
         }
+        // A Caps Lock press under 300 ms does not block another hold key, and
+        // its delayed start does nothing while another hold is active.
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let key_down = own_slot();
+        let mut scroll = HoldMachine::new(parse_hotkey("ScrollLock").unwrap(), key_down);
+        let mut caps = HoldMachine::caps_lock(key_down);
+        let actions = [
+            caps.press(CAPS, &HashSet::from([CAPS]), at(0)),
+            scroll.press(SCROLL, &HashSet::from([SCROLL]), at(50)),
+            caps.tick(at(300)),
+            caps.release(CAPS, at(400)),
+            scroll.release(SCROLL, at(900)),
+        ];
+        assert_eq!(
+            actions,
+            [None, Some(Start), None, None, Some(Stop)],
+            "caps delayed start yields to an active hold"
+        );
     }
 }

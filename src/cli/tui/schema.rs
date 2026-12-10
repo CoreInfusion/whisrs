@@ -844,7 +844,15 @@ const HOTKEYS: &[Field] = &[
         "hotkeys.hold",
         "hold",
         HOTKEY,
-        "Push-to-talk: dictate while it is held, transcribe on release.",
+        "Push-to-talk: dictate while it is held, transcribe on release. A mouse button works \
+         too (MouseSide).",
+    ),
+    field(
+        "hotkeys.caps_lock_hold",
+        "caps lock hold",
+        Kind::Bool,
+        "X11 only: tap Caps Lock for caps as usual, hold it to dictate (push-to-talk). Caps \
+         is left as it was after a hold.",
     ),
 ];
 
@@ -1578,6 +1586,7 @@ mod tests {
                 recording: some("e"),
                 next_profile: some("f"),
                 hold: some("g"),
+                caps_lock_hold: true,
             }),
             hooks: Some(HooksConfig {
                 media_auto_pause: true,
@@ -1991,7 +2000,9 @@ mod tests {
     #[test]
     fn every_hotkey_row_uses_the_dialog() {
         for (path, field) in every_field() {
-            let hotkey = path.starts_with("hotkeys.") || path.ends_with("hotkey");
+            // `caps_lock_hold` is a switch, not a binding.
+            let hotkey = (path.starts_with("hotkeys.") && path != "hotkeys.caps_lock_hold")
+                || path.ends_with("hotkey");
             assert_eq!(hotkey, matches!(field.kind, Kind::Hotkey { .. }), "{path}");
         }
     }
